@@ -12,6 +12,9 @@ void vehicle_actuator_command_safe_default(vehicle_actuator_command_t *out)
     out->motion_mode = ECU_MOTION_MODE_POSITIVE_ACKERMANN;
     out->active_gear = ECU_GEAR_REQUEST_P;
     out->target_speed_mps = 0.0f;
+    out->ackermann_linked = false;
+    out->steering_wheelbase_mm = ECU_VEHICLE_WHEELBASE_MM;
+    out->steering_track_width_mm = ECU_VEHICLE_TRACK_WIDTH_DEFAULT_MM;
     for (uint8_t i = 0U; i < ECU_WHEEL_COUNT; ++i) {
         out->target_wheel_speed_mps[i] = 0.0f;
         out->target_steer_deg[i] = 0.0f;
@@ -156,6 +159,7 @@ static void apply_commissioning_steer_only_direct_targets(vehicle_actuator_comma
     if (out == 0) {
         return;
     }
+    out->ackermann_linked = false;
     for (uint32_t wheel = 0U; wheel < ECU_WHEEL_COUNT; ++wheel) {
         out->target_wheel_speed_mps[wheel] = 0.0f;
         out->target_steer_deg[wheel] = steer_deg;

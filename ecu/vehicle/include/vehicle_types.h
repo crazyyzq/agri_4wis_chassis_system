@@ -47,6 +47,10 @@ typedef struct {
     float target_speed_mps;
     float target_wheel_speed_mps[ECU_WHEEL_COUNT];
     float target_steer_deg[ECU_WHEEL_COUNT];
+    /* Explicit linkage contract; false for direct commissioning/adjustment. */
+    bool ackermann_linked;
+    float steering_wheelbase_mm;
+    float steering_track_width_mm;
     float target_height_mm;
     float height_rate_mm_s;
     vehicle_lift_request_t lift_request;

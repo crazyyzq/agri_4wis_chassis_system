@@ -394,11 +394,10 @@
 #define ECU_CANOPEN_STEER_POSITION_NEUTRAL_DEADBAND_COUNTS  (1500)
 /* Ackermann steering follows one coherent four-axis command trajectory. The
  * largest axis error selects one of four discrete bands. These are virtual
- * target-following limits inside the ECU, not motor velocity/acceleration
- * limits. They are intentionally faster than the physical drive profile so
- * the latest joystick target reaches the drive without a second slow filter.
- * The drive still enforces the 3000 rpm and 50 motor-rps^2 mechanical limits
- * through 0x6081/0x6083/0x6084.
+ * target-following ceilings inside the ECU. The synchronized shaper also caps
+ * them by 0x6081/0x6083/0x6084: outrunning the physical drive would let a short
+ * axis finish before a long axis despite proportional command positions.
+ * Motor limits remain 3000 rpm and 50 motor-rps^2.
  */
 #define ECU_CANOPEN_STEER_TARGET_HOLD_COUNTS                       (750)
 #define ECU_CANOPEN_STEER_TARGET_ERROR_FINE_COUNTS                 (12000)
@@ -414,9 +413,8 @@
 #define ECU_CANOPEN_STEER_TARGET_ACCEL_LARGE_COUNTS_PER_SEC2       (3000000)
 #define ECU_CANOPEN_STEER_TARGET_DECEL_COUNTS_PER_SEC2             (2500000)
 /* A moving joystick target may reverse before the previous target has been
- * reached. Keep a separately named virtual deceleration so the ECU stops
- * advancing the obsolete target quickly. The drive's lower physical profile
- * deceleration remains authoritative for smooth mechanical reversal.
+ * reached. This retarget deceleration ceiling is additionally bounded by the
+ * verified physical profile to preserve continuous commanded velocity.
  */
 #define ECU_CANOPEN_STEER_TARGET_REVERSAL_DECEL_COUNTS_PER_SEC2    (3000000)
 /* Below this virtual target-velocity magnitude, settling to exact zero cannot
@@ -730,9 +728,9 @@ typedef enum {
     (ECU_CAN2_MOTION_ENCODER_COUNTS_PER_REV * ECU_STEER_GEAR_REDUCTION)
 #define ECU_STEER_MOTOR_MAX_RPM                      (3000.0f)
 /* Node5..8 have 10000 count/rev. Profile velocity objects use 0.1 count/s,
- * while the ECU target trajectory integrates position count/s. The command
- * horizon may move faster than the physical axis so it can represent the
- * latest operator request; only the drive profile limits actual motor motion.
+ * while the ECU target trajectory integrates position count/s. The legacy
+ * command ceiling remains an upper bound; synchronized Ackermann trajectories
+ * additionally respect the physical speed and verified profile limits.
  */
 #define ECU_STEER_MAX_POSITION_COUNTS_PER_SEC        (500000)
 #define ECU_STEER_COMMAND_TARGET_MAX_COUNTS_PER_SEC  (1500000)

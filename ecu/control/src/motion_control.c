@@ -99,6 +99,10 @@ void motion_control_build_candidate(ecu_motion_mode_t mode,
         return;
     }
     out->motion_mode = mode;
+    out->ackermann_linked = mode == ECU_MOTION_MODE_POSITIVE_ACKERMANN ||
+                            mode == ECU_MOTION_MODE_REVERSE_ACKERMANN;
+    out->steering_wheelbase_mm = limits->wheelbase_mm;
+    out->steering_track_width_mm = limits->track_width_mm;
     float limited_speed_mps = clampf(speed_mps, limits->max_speed_mps);
     float steer_deg = clampf(steer_input_deg, limits->max_steer_deg);
 

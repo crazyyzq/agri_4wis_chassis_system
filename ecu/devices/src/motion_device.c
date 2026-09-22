@@ -1239,6 +1239,9 @@ static bool command_changed(const motion_device_state_t *state,
     }
 
     if (state->last_motion_command.source != command->source ||
+        state->last_motion_command.ackermann_linked != command->ackermann_linked ||
+        state->last_motion_command.steering_wheelbase_mm != command->steering_wheelbase_mm ||
+        state->last_motion_command.steering_track_width_mm != command->steering_track_width_mm ||
         state->last_motion_command.motion_mode != command->motion_mode ||
         state->last_motion_command.active_gear != command->active_gear ||
         state->last_motion_command.target_speed_mps != command->target_speed_mps ||
@@ -1578,6 +1581,7 @@ static bool all_steer_axes_realtime_ready(motion_device_state_t *state,
 }
 
 static bool build_steer_group_targets(motion_device_state_t *state,
+                                      const ecu_hardware_config_t *config,
                                       uint32_t elapsed_ms,
                                       int32_t out_targets[ECU_WHEEL_COUNT])
 {
@@ -1619,10 +1623,24 @@ static bool build_steer_group_targets(motion_device_state_t *state,
         current_targets[wheel] = state->steer_commanded_target_counts[wheel];
     }
 
+    state->steer_ackermann_linked = false;
     if (fixed_posture_path) {
         memcpy(out_targets, requested_targets, sizeof(requested_targets));
         state->steer_group_commanded_speed_counts_per_sec = 0;
         state->steer_follow_band = MOTION_STEER_FOLLOW_BAND_HOLD;
+    } else if (state->last_motion_command_valid &&
+               state->last_motion_command.ackermann_linked &&
+               !state->last_motion_command.steer_zero_calibration_domain_active &&
+               !state->last_motion_command.track_assist_requested) {
+        if (!motion_setpoint_shape_ackermann(current_targets, requested_targets,
+                state->steer_commanded_velocity_counts_per_sec,
+                state->last_motion_command.steering_wheelbase_mm,
+                state->last_motion_command.steering_track_width_mm,
+                config->steer_deg_to_counts, elapsed_ms, out_targets, shaped_velocity,
+                &state->steer_group_commanded_speed_counts_per_sec,
+                &state->steer_follow_band, &state->steer_ackermann_linked)) {
+            return false;
+        }
     } else if (!motion_setpoint_shape_steering_group(
                    current_targets,
                    requested_targets,
@@ -5471,7 +5489,7 @@ ecu_device_apply_result_t motion_device_flush_realtime(motion_device_state_t *st
                                       (uint32_t)(now_ms -
                                                  state->steer_realtime_last_flush_ms);
                 state->steer_realtime_last_flush_ms = now_ms;
-                if (build_steer_group_targets(state, elapsed_ms, next_targets)) {
+                if (build_steer_group_targets(state, config, elapsed_ms, next_targets)) {
                     memcpy(state->steer_next_group_target_counts,
                            next_targets,
                            sizeof(state->steer_next_group_target_counts));
@@ -5541,7 +5559,7 @@ ecu_device_apply_result_t motion_device_flush_realtime(motion_device_state_t *st
         send_can2_feedback_sync_if_due(state, canopen, now_ms);
         return flush_drive_velocity_realtime(state, canopen, config, now_ms);
     }
-    if (!build_steer_group_targets(state, elapsed_ms, target_counts)) {
+    if (!build_steer_group_targets(state, config, elapsed_ms, target_counts)) {
         canopen_master_service_note_pdo_same_target_coalesced(canopen);
         return flush_drive_velocity_realtime(state, canopen, config, now_ms);
     }

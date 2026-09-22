@@ -96,8 +96,9 @@ def test_steering_remote_follow_uses_latest_target_trajectory_not_raw_jitter(roo
     assert "current_velocity_counts_per_sec" in shaper_c
     assert "output_velocity_counts_per_sec" in shaper_c
     assert "approach_nonnegative" not in shaper_c
-    assert "*output_group_speed_counts_per_sec = 0;" not in shaper_c
-    assert "bool axis_settled" in shaper_c
+    assert "bool group_settled" in shaper_c
+    assert "bool axis_settled" not in shaper_c
+    assert "advance_steering_common_progress" in shaper_c
     assert "band == MOTION_STEER_FOLLOW_BAND_HOLD" not in shaper_c
     steer_gate_fn = motion_c.split(
         "static bool motion_device_update_steer_safety_gate", 1

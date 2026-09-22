@@ -542,9 +542,9 @@ def test_can2_motion_uses_one_coherent_four_axis_setpoint_shaper(root: pathlib.P
         "integer_sqrt_u64",
         "current_velocity_counts_per_sec",
         "output_velocity_counts_per_sec",
-        "signs_are_opposite",
-        "approach_signed",
-        "scale_axis_acceleration",
+        "advance_steering_common_progress",
+        "common_step",
+        "next_group_speed",
         "ECU_CANOPEN_STEER_TARGET_REVERSAL_DECEL_COUNTS_PER_SEC2",
         "reversal_through_zero",
     ]:

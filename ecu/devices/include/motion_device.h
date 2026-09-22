@@ -257,6 +257,7 @@ typedef struct {
     int32_t steer_commanded_target_counts[ECU_WHEEL_COUNT];
     int32_t steer_commanded_velocity_counts_per_sec[ECU_WHEEL_COUNT];
     int32_t steer_group_commanded_speed_counts_per_sec;
+    bool steer_ackermann_linked;
     motion_steer_follow_band_t steer_follow_band;
     steering_transition_planner_t steer_transition_planner;
     bool steer_pending_target[ECU_WHEEL_COUNT];
