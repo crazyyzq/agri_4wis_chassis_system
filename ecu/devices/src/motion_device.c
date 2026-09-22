@@ -4947,9 +4947,87 @@ void motion_device_init(motion_device_state_t *state)
     }
 }
 
-/* Apply a per-axis speed envelope to open-loop current assist.  Current mode
- * controls torque, not speed; without this feedback gate an unloaded wheel can
- * accelerate while the other wheels are still overcoming static load. */
+static uint8_t track_assist_next_derate_level(uint8_t current_level,
+                                              int32_t absolute_velocity)
+{
+    if (current_level > 4U) {
+        current_level = 4U;
+    }
+
+    /* Escalate only one band per fresh feedback sample. This avoids a single
+     * velocity spike changing a loaded axis from full torque to minimum torque
+     * in one control pass. */
+    switch (current_level) {
+    case 0U:
+        return absolute_velocity >=
+               ECU_TRACK_ASSIST_DERATE_LEVEL1_VELOCITY_UNITS ? 1U : 0U;
+    case 1U:
+        if (absolute_velocity >=
+                ECU_TRACK_ASSIST_DERATE_LEVEL2_VELOCITY_UNITS) {
+            return 2U;
+        }
+        return absolute_velocity <=
+               ECU_TRACK_ASSIST_DERATE_LEVEL1_RESUME_VELOCITY_UNITS ? 0U : 1U;
+    case 2U:
+        if (absolute_velocity >=
+                ECU_TRACK_ASSIST_DERATE_LEVEL3_VELOCITY_UNITS) {
+            return 3U;
+        }
+        return absolute_velocity <=
+               ECU_TRACK_ASSIST_DERATE_LEVEL2_RESUME_VELOCITY_UNITS ? 1U : 2U;
+    case 3U:
+        if (absolute_velocity >=
+                ECU_TRACK_ASSIST_DERATE_LEVEL4_VELOCITY_UNITS) {
+            return 4U;
+        }
+        return absolute_velocity <=
+               ECU_TRACK_ASSIST_DERATE_LEVEL3_RESUME_VELOCITY_UNITS ? 2U : 3U;
+    default:
+        return absolute_velocity <=
+               ECU_TRACK_ASSIST_DERATE_LEVEL4_RESUME_VELOCITY_UNITS ? 3U : 4U;
+    }
+}
+
+static int16_t track_assist_apply_derate(int16_t requested_current_10ma,
+                                         uint8_t derate_level)
+{
+    int32_t numerator = 1;
+    int32_t denominator = 1;
+
+    switch (derate_level) {
+    case 1U:
+        numerator = ECU_TRACK_ASSIST_DERATE_LEVEL1_NUMERATOR;
+        denominator = ECU_TRACK_ASSIST_DERATE_LEVEL1_DENOMINATOR;
+        break;
+    case 2U:
+        numerator = ECU_TRACK_ASSIST_DERATE_LEVEL2_NUMERATOR;
+        denominator = ECU_TRACK_ASSIST_DERATE_LEVEL2_DENOMINATOR;
+        break;
+    case 3U:
+        numerator = ECU_TRACK_ASSIST_DERATE_LEVEL3_NUMERATOR;
+        denominator = ECU_TRACK_ASSIST_DERATE_LEVEL3_DENOMINATOR;
+        break;
+    case 4U:
+        numerator = ECU_TRACK_ASSIST_DERATE_LEVEL4_NUMERATOR;
+        denominator = ECU_TRACK_ASSIST_DERATE_LEVEL4_DENOMINATOR;
+        break;
+    default:
+        return requested_current_10ma;
+    }
+
+    int32_t derated =
+        ((int32_t)requested_current_10ma * numerator) / denominator;
+    if (derated == 0 && requested_current_10ma != 0) {
+        derated = requested_current_10ma > 0 ? 1 : -1;
+    }
+    return (int16_t)derated;
+}
+
+/* Current mode controls torque rather than wheel speed. Fresh TPDO0 feedback
+ * applies a per-axis hysteretic derating ladder. Valid motion feedback never
+ * causes an abrupt zero-current command; only stale/non-enabled feedback and
+ * higher-level safety gates remove that axis immediately.
+ */
 static int16_t limit_track_assist_current_by_feedback(
     motion_device_state_t *state,
     const canopen_master_service_t *canopen,
@@ -4969,27 +5047,31 @@ static int16_t limit_track_assist_current_by_feedback(
                                                    &feedback) ||
         !can2_feedback_operation_enabled(node->node_id, &feedback)) {
         state->track_assist_feedback_invalid_mask |= bit;
+        state->track_assist_derate_level[wheel] = 0U;
+        state->track_assist_derate_feedback_ms[wheel] = 0U;
         return 0;
     }
     state->track_assist_feedback_invalid_mask &= (uint8_t)~bit;
 
     int32_t absolute_velocity =
         i32_abs_saturating(feedback.actual_velocity_units);
-    if (absolute_velocity >= ECU_TRACK_ASSIST_OVERSPEED_VELOCITY_UNITS) {
+    if (feedback.last_tpdo0_ms !=
+            state->track_assist_derate_feedback_ms[wheel]) {
+        state->track_assist_derate_feedback_ms[wheel] =
+            feedback.last_tpdo0_ms;
+        state->track_assist_derate_level[wheel] =
+            track_assist_next_derate_level(
+                state->track_assist_derate_level[wheel],
+                absolute_velocity);
+    }
+    if (state->track_assist_derate_level[wheel] != 0U) {
         state->track_assist_overspeed_mask |= bit;
-    } else if ((state->track_assist_overspeed_mask & bit) != 0U &&
-               absolute_velocity <=
-                   ECU_TRACK_ASSIST_OVERSPEED_RESUME_VELOCITY_UNITS) {
+    } else {
         state->track_assist_overspeed_mask &= (uint8_t)~bit;
     }
-
-    if ((state->track_assist_overspeed_mask & bit) != 0U) {
-        return 0;
-    }
-    if (absolute_velocity >= ECU_TRACK_ASSIST_SLOWDOWN_VELOCITY_UNITS) {
-        return (int16_t)(requested_current_10ma / 2);
-    }
-    return requested_current_10ma;
+    return track_assist_apply_derate(
+        requested_current_10ma,
+        state->track_assist_derate_level[wheel]);
 }
 
 ecu_device_apply_result_t motion_device_apply(motion_device_state_t *state,
@@ -5127,6 +5209,7 @@ ecu_device_apply_result_t motion_device_apply(motion_device_state_t *state,
     bool drive_enable_requested =
         can2_zero_speed_operation_enable_permitted(command);
     bool track_assist_current_allowed =
+        drive_output_allowed(command) &&
         command->track_assist_requested &&
         command->track_assist_active &&
         command->high_voltage_feedback_ready &&
@@ -5137,6 +5220,12 @@ ecu_device_apply_result_t motion_device_apply(motion_device_state_t *state,
     if (!track_assist_current_allowed) {
         state->track_assist_overspeed_mask = 0U;
         state->track_assist_feedback_invalid_mask = 0U;
+        memset(state->track_assist_derate_level,
+               0,
+               sizeof(state->track_assist_derate_level));
+        memset(state->track_assist_derate_feedback_ms,
+               0,
+               sizeof(state->track_assist_derate_feedback_ms));
     }
     bool ok = true;
     for (uint32_t wheel = 0U; wheel < ECU_WHEEL_COUNT; ++wheel) {

@@ -299,6 +299,7 @@ void runtime_monitor_print_cpu0(const runtime_monitor_snapshot_t *snapshot)
            "auth=%s adjust=%s "
            "estop=%s diag=%s "
            "remote[steer=%d thr=%d clr=%d trk=%d ch10=%u ch14=%u "
+           "ppm[home=%u clr=%u thr=%u gear=%u] "
            "b1_cnt=%u b1_lat=%s zero_raw=%s zero_req=%s zero_blk=%s "
            "zero_state=%u zero_runs=%lu]\r\n",
            (unsigned long)snapshot->now_ms,
@@ -325,6 +326,10 @@ void runtime_monitor_print_cpu0(const runtime_monitor_snapshot_t *snapshot)
            (int)snapshot->remote_track_per_mille,
            (unsigned int)snapshot->sbus_ppm_channels[ECU_SBUS_CH_HORN],
            (unsigned int)snapshot->sbus_ppm_channels[ECU_SBUS_CH_TRACK],
+           (unsigned int)snapshot->sbus_ppm_channels[ECU_SBUS_CH_HOME],
+           (unsigned int)snapshot->sbus_ppm_channels[ECU_SBUS_CH_CLEARANCE],
+           (unsigned int)snapshot->sbus_ppm_channels[ECU_SBUS_CH_THROTTLE],
+           (unsigned int)snapshot->sbus_ppm_channels[ECU_SBUS_CH_GEAR],
            (unsigned int)snapshot->b1_zero_calibration_press_count,
            bool_text(snapshot->b1_zero_calibration_pressed_latched),
            bool_text(snapshot->b1_zero_calibration_raw_request),
@@ -483,7 +488,7 @@ void runtime_monitor_print_cpu0(const runtime_monitor_snapshot_t *snapshot)
     printf("[ECU HYD] hyd=%s valve_cmd=0x%08lx valve_req=0x%08lx valve_out=0x%08lx "
            "valve_block=0x%08lx pump[state=%u fb=%s vel=%ld timeout=%lu] "
            "pump_tpdo[fresh=%s t0=%lu/%lu t1=%lu/%lu sw=0x%04x flt=0x%08lx] "
-           "lift[state=%u req=%d active=%d fresh=0x%02x fault=0x%02x pre=%u q=%lu rej=%lu fail=%lu rec=%lu "
+           "lift[state=%u req=%d active=%d fresh=0x%02x fault=0x%02x pre=%u q=%lu rej=%lu fail=%lu rec=%lu fb_retry=%lu fb_timeout=%lu "
            "range[rej=%lu low=0x%02x high=0x%02x invalid=0x%02x] "
            "delta=%ld spread=%ld max_spread=%ld spread_warn=%lu "
            "actual=%ld/%ld/%ld/%ld t0=%ld e0=%ld] "
@@ -515,6 +520,8 @@ void runtime_monitor_print_cpu0(const runtime_monitor_snapshot_t *snapshot)
            (unsigned long)snapshot->lift_interpolation_reject_count,
            (unsigned long)snapshot->lift_interpolation_failure_count,
            (unsigned long)snapshot->lift_interpolation_recovery_count,
+           (unsigned long)snapshot->lift_post_sync_feedback_retry_count,
+           (unsigned long)snapshot->lift_post_sync_feedback_timeout_count,
            (unsigned long)snapshot->lift_range_direction_reject_count,
            (unsigned int)snapshot->lift_below_safe_range_mask,
            (unsigned int)snapshot->lift_above_safe_range_mask,
@@ -870,7 +877,7 @@ void runtime_monitor_print_cpu0(const runtime_monitor_snapshot_t *snapshot)
         const canopen_node_feedback_t *feedback =
             &snapshot->can3_canopen_snapshot.node_feedback[node];
         printf(" n%u[fresh=%s p0=%s/%lu@%lu p1=%s/%lu@%lu pos=%ld vel=%ld "
-               "fault=0x%08lx sw=0x%04x cur=%d mal=%lu]",
+               "fault=0x%08lx emcy=%lu/0x%04x@%lu sw=0x%04x cur=%d mal=%lu]",
                (unsigned int)node,
                bool_text(feedback->feedback_fresh),
                bool_text(feedback->tpdo0_valid),
@@ -882,6 +889,9 @@ void runtime_monitor_print_cpu0(const runtime_monitor_snapshot_t *snapshot)
                (long)feedback->actual_position_counts,
                (long)feedback->actual_velocity_units,
                (unsigned long)feedback->fault_latched,
+               (unsigned long)feedback->emcy_fault_count,
+               (unsigned int)feedback->last_emcy_fault_code,
+               (unsigned long)feedback->last_emcy_fault_ms,
                (unsigned int)feedback->statusword,
                (int)feedback->actual_current_raw,
                (unsigned long)feedback->malformed_tpdo_count);

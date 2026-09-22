@@ -58,14 +58,10 @@ static const ecu_config_t s_default_config = {
 /* Track-width adjustment helper gains in vehicle leg order:
  *   leg 1 front-right, leg 2 front-left, leg 3 rear-left, leg 4 rear-right.
  *
- * Current-mode RPDO3 writes this table directly to each drive node's 0x2340
- * target-current object; it is not multiplied by drive_direction_sign.  With
- * the steering posture below, field commissioning shows that track-width
- * extension current signs correspond to the crab-equivalent posture.  A
- * steering representation change of 180 degrees requires the associated
- * rolling-current sign to change as well.  Retraction negates this table in
- * the command arbiter.  Keep the signs here rather than in the actuator logic
- * so a later plumbing/posture change remains a configuration edit.
+ * RPDO3 writes this table directly to each drive node's 0x2340 target-current
+ * object; it is not multiplied by drive_direction_sign. Retraction negates the
+ * table in the command arbiter. Keep these measured, per-axis values and signs
+ * in configuration so actuator logic remains topology-independent.
  */
 static const track_adjust_config_t s_track_adjust_config = {
     .steer_target_deg = {

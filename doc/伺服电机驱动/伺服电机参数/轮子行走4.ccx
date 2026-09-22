@@ -1,0 +1,184 @@
+14
+1
+95,0,Host Config State,2:0:0:1792:0:-1:150:-1:-1:-1:-1:-1:-1:-1:-1:-1:-1:-1:-1:-1
+87,0,q¨hÍ{,2
+40,0,Motor Type,48
+89,0,Amp Max Voltage,1850
+84,0,Amp ISense,20050
+83,0,Amp Continuous Current,3600
+82,0,Amp Peak Current,7200
+88,0,Amp Peak Current Time,10000
+0,0,Current Cp,500
+1,0,Current Ci,10
+2,0,Programmed Current Command,0
+19,0,Analog Input Scale,1538
+1a,0,Analog Input Offset,0
+21,0,User Peak Current Limit,5000
+22,0,User Continuous Current Limit,2500
+23,0,User Peak Current Time Limit,10000
+24,0,Desired State,30
+26,0,Analog Input Deadband,0
+27,0,Velocity Vp,50
+28,0,Velocity Vi,8
+2f,0,Programmed Velocity Command,0
+31,0,Velocity Gains Scalor,0
+36,0,Velocity Loop Acceleration Limit,300
+37,0,Velocity Loop Deceleration Limit,300
+39,0,Velocity Fast Stop Ramp,1000
+3a,0,Velocity Loop Velocity Limit,5000000
+3f,0,Velocity Tracking Time,100
+3e,0,Velocity Tracking Window,400000
+41,0,Motor Manufacturer,
+42,0,Motor Model Number,
+43,0,Motor Units,0
+44,0,Motor Inertia,14100000
+46,0,Motor Brake,1
+48,0,Motor Torque Constant,40000
+49,0,Motor Resistance,15
+4a,0,Motor Inductance,54
+4b,0,Motor Peak Torque,2000000
+4c,0,Motor Continuous Torque,1000000
+4d,0,Motor Velocity Limit,6500000
+4e,0,Motor Wiring,0
+53,0,Brake/Stop Delay Time,300
+54,0,Motor Brake Delay Time,200
+55,0,Brake/Stop Activation Velocity,5000
+56,0,Motor Back Emf Constant,2470
+6a,0,Commanded Current Ramp,0
+70,0,Output 1 Config,100:4000:0
+78,0,Input 1 Config,11
+79,0,Input 2 Config,0
+7a,0,Input 3 Config,0
+7b,0,Input 4 Config,0
+7c,0,Input 5 Config,0
+7d,0,Input 6 Config,0
+80,0,Amp Model Number,BC_HC_180_35_C
+86,0,Servo Period,8
+8a,0,Voltage Sense,2012
+92,0,Amp Name,
+98,0,Function Generator Config,8193
+99,0,Function Generator Frequency,10
+9a,0,Function Generator Amplitude,0
+9b,0,Function Generator Duty Cycle,1000
+a5,0,Input Configuration Register,15
+a7,0,Fault Mask,1983
+a8,0,Digital Command Config,0
+a9,0,Digital Command Scaling,983041
+ad,0,Hardware Type,619
+ae,0,Current Loop Offset,0
+30,0,Position Pp,1000
+33,0,Position Vff,16384
+34,0,Position Aff,0
+45,0,Motor Pole Pairs,5
+4f,0,Motor Hall Offset,-30
+50,0,Motor Hall Type,1
+52,0,Motor Hall Wiring,112
+5f,0,¦¯“úÇäh,8448:200:0:775:1550:775:-12774:32763:5813
+60,0,Motor Encoder Type,0
+12a,0,Motor Encoder Options,0
+12b,0,Position Encoder Options,0
+61,0,Motor Encoder Units,0
+62,0,Motor Encoder Counts,10000
+63,0,Motor Encoder Resolution,10
+64,0,Motor Electrical Distance,3000000
+65,0,Motor Encoder Direction,1
+6c,0,Position Capture Control Register,13
+71,0,Output 2 Config,100:4000:0
+8e,0,Amp Ref Scale,10800
+af,0,Amp Options Register,2
+b1,0,Increment Rate,0
+b2,0,Commutation Mode,0
+ba,0,Position Following Error Limit,10000
+bb,0,Position Following Warning Limit,5000
+bc,0,Position Tracking Window,2500
+bd,0,Position Tracking Window Time,10
+c8,0,Trajectory Profile Mode,256
+ca,0,Trajectory Position Command,0
+cb,0,Trajectory Max Velocity,1291667
+cc,0,Trajectory Max Accel,258000
+cd,0,Trajectory Max Decel,258000
+cf,0,Trajectory Abort Decel,258000
+f0,0,Input 1 Debounce Time,0
+f1,0,Input 2 Debounce Time,0
+f2,0,Input 3 Debounce Time,0
+f3,0,Input 4 Debounce Time,0
+f4,0,Input 5 Debounce Time,0
+f5,0,Input 6 Debounce Time,0
+121,0,Network Options,0
+114,0,Velocity Vi Drain,0
+13b,0,Motor Over Temp Limit,0
+19d,0,Motor Wire Check Current,0
+15b,0,Brake Enable Delay Time,0
+10c,0,Network Heart Beat Time,0
+10d,0,CANopen Node Guarding Time,0
+10e,0,CANopen Node Guarding Life Time Factor,0
+109,0,Camming Master Velocity,0
+105,0,Camming Configuration,0
+106,0,Camming Forward Delay,0
+107,0,Camming Reverse Delay,0
+104,0,Phase Init Config,0
+be,0,Software Limit Deceleration,0
+e4,0,Phase Init Current,1538
+e5,0,Phase Init Time,400
+58,0,Gear Ratio,65537
+b6,0,PWM Deadband,1000
+ea,0,Detent Correction Gain,0
+57,0,Micro Steps Per Rev.,0
+59,0,Hall Velocity Shift,8
+5a,0,Multi Mode Port Configuration,0
+5b,0,Position Encoder Resolution,4000
+5c,0,Position Encoder Direction,0
+5d,0,Position Encoder Type,0
+67,0,Analog Encoder Shift,6
+6b,0,Velocity Loop Command Filter,-7936:200:0:775:1550:775:-7936:32763:5813
+6f,0,PWM Mode,0
+72,0,Output 3 Config,100:4000:0
+b3,0,Analog Encoder Scale,6667
+b8,0,Positive Software Limit,0
+b9,0,Negative Software Limit,0
+bf,0,Home Current Delay Time,250
+c1,0,Node ID configuration,2048
+c2,0,Home Configuration,564
+c3,0,Home Velocity Fast,130000
+c4,0,Home Velocity Slow,26667
+c5,0,Home Accel/Decel,26000
+c6,0,Home Offset,-300000
+c7,0,Home Current,385
+ce,0,Trajectory Max Jerk,1032000
+d8,0,Regen Resistance,0
+d9,0,Regen Continuous Power,0
+da,0,Regen Peak Power,0
+db,0,Regen Peak Power Time,0
+e1,0,Regen Resistor Model Number,
+e3,0,Position Loop Gains Multiplier,100
+e8,0,uStep Holding Current,0
+e9,0,uStep Run To Hold Time,0
+73,0,Output 4 Config,0:0:0
+7e,0,Input 7 Config,0
+7f,0,Input 8 Config,0
+d0,0,Input 9 Config,0
+d1,0,Input 10 Config,0
+d2,0,Input 11 Config,0
+d3,0,Input 12 Config,0
+f6,0,Input 7 Debounce Time,0
+f7,0,Input 8 Debounce Time,0
+f8,0,Input 9 Debounce Time,0
+f9,0,Input 10 Debounce Time,0
+fa,0,Input 11 Debounce Time,0
+fb,0,Input 12 Debounce Time,0
+103,0,Network address Input Map,-2147483648
+116,0,CANopen quick stop code,2
+117,0,CANopen shutdown option code,0
+118,0,CANopen disable option code,1
+119,0,CANopen halt option code,1
+11a,0,Amp Scaling Config,-65536
+550,0,Customer Para0,0
+551,0,Customer Para1,0
+552,0,Customer Para2,0
+553,0,Customer Para3,0
+554,0,Customer Para4,0
+555,0,Customer Para5,0
+556,0,Customer Para6,0
+557,0,Customer Para7,0
+558,0,Customer Para8,0
+94c,0,basic host cfg,14

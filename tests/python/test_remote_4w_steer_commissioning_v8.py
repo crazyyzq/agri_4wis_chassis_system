@@ -541,10 +541,14 @@ def test_v10_steering_tpdo_observer_limits_hardware_filters_without_hal_fallback
     assert "ECU_CANOPEN_TPDO_EXACT_MASK" in canopen_c
     assert "Register TPDO0" in observer_fn
     assert "TPDO1 is registered as exact per-node filters" in observer_fn
-    assert observer_fn.count("CO_CANrxBufferInit") == 3
+    # TPDO0 range, per-node TPDO1, heartbeat range and EMCY range each consume
+    # one registration site.  CPU0 disables unused TIME/LSS consumers so these
+    # four observer classes still fit the HPM CAN controller's 16 filters.
+    assert observer_fn.count("CO_CANrxBufferInit") == 4
     assert "ECU_CANOPEN_TPDO1_BASE" in observer_fn
     assert "ECU_CANOPEN_TPDO2_BASE + node" in observer_fn
     assert "CANOPEN_MASTER_HEARTBEAT_BASE" in observer_fn
+    assert "CANOPEN_MASTER_EMCY_BASE" in observer_fn
     assert "bus_tpdo_node_range(service->snapshot.bus" in observer_fn
     assert "first_node" in observer_fn
     assert "last_node" in observer_fn

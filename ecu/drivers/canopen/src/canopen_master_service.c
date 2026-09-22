@@ -25,6 +25,8 @@ uint16_t CO_CANrxMsg_readIdent(CO_CANrxMsg_t *rxMsg);
 #define CANOPEN_MASTER_NMT_CONTROL (CO_NMT_ERR_ON_ERR_REG | CO_ERR_REG_GENERIC_ERR | CO_ERR_REG_COMMUNICATION)
 #define CANOPEN_MASTER_PDO_TX_COMPLETE_POLL_US (300U)
 #define CANOPEN_MASTER_SYNC_COB_ID (0x080U)
+#define CANOPEN_MASTER_EMCY_BASE (0x080U)
+#define CANOPEN_MASTER_EMCY_RANGE_MASK (0x780U)
 #define CANOPEN_MASTER_HEARTBEAT_BASE (0x700U)
 #define CANOPEN_MASTER_HEARTBEAT_RANGE_MASK (0x7F0U)
 #define ECU_CANOPEN_TPDO0_RANGE_MASK (0x7F0U)
@@ -35,6 +37,9 @@ uint16_t CO_CANrxMsg_readIdent(CO_CANrxMsg_t *rxMsg);
  * project code after CO_CANinit() and before CO_CANopenInit(); do not add a raw
  * CAN fallback.
  */
+/* HPM6750 classic CAN exposes at most 16 hardware filters.  The CPU0 target
+ * disables unused CANopen TIME and LSS objects, leaving 15 filters in use on
+ * CAN2 after the EMCY observer is added and one hardware slot in reserve. */
 #define CANOPEN_MASTER_RX_OBSERVER_CAPACITY (16U)
 #define CANOPEN_MASTER_OD_ENTRY_CAPACITY (48U)
 
@@ -58,6 +63,7 @@ static bool debug_command_to_nmt(canopen_master_debug_command_t command,
                                  CO_NMT_command_t *out);
 static void steer_tpdo_rx_callback(void *object, void *message);
 static void heartbeat_rx_callback(void *object, void *message);
+static void emcy_rx_callback(void *object, void *message);
 static void complete_in_flight_sync(canopen_master_service_t *service,
                                     uint32_t now_ms);
 
@@ -2502,6 +2508,66 @@ static void heartbeat_rx_callback(void *object, void *message)
     service->snapshot.last_heartbeat_ms = canopen_isr_now_ms();
 }
 
+/* Observe remote-node EMCY through the same CANopenNode RX path as TPDO and
+ * heartbeat traffic.  The native exact 0x080 SYNC observer is registered
+ * before this broader range observer; explicitly excluding node zero is an
+ * additional guard against treating SYNC as a drive fault. */
+static void emcy_rx_callback(void *object, void *message)
+{
+    canopen_master_service_t *service = (canopen_master_service_t *)object;
+    CO_CANrxMsg_t *rx_msg = (CO_CANrxMsg_t *)message;
+    uint8_t first_node = 0U;
+    uint8_t last_node = 0U;
+    uint8_t required_mask = 0U;
+
+    if (service == NULL || rx_msg == NULL ||
+        !bus_tpdo_node_range(service->snapshot.bus,
+                             &first_node,
+                             &last_node,
+                             &required_mask)) {
+        return;
+    }
+    (void)required_mask;
+
+    const uint16_t cob_id = CO_CANrxMsg_readIdent(rx_msg);
+    if (cob_id <= CANOPEN_MASTER_EMCY_BASE ||
+        cob_id < (uint16_t)(CANOPEN_MASTER_EMCY_BASE + first_node) ||
+        cob_id > (uint16_t)(CANOPEN_MASTER_EMCY_BASE + last_node)) {
+        return;
+    }
+
+    const uint8_t node_id = (uint8_t)(cob_id - CANOPEN_MASTER_EMCY_BASE);
+    if (node_id >= CANOPEN_MASTER_NODE_FEEDBACK_SLOTS) {
+        return;
+    }
+
+    canopen_node_feedback_t *feedback =
+        &service->snapshot.node_feedback[node_id];
+    const uint8_t dlc = CO_CANrxMsg_readDLC(rx_msg);
+    uint8_t *data = CO_CANrxMsg_readData(rx_msg);
+    if (dlc != 8U || data == NULL) {
+        begin_feedback_write(feedback);
+        feedback->malformed_emcy_count++;
+        end_feedback_write(feedback);
+        return;
+    }
+
+    const uint32_t now_ms = canopen_isr_now_ms();
+    const uint16_t error_code = canopen_read_le_u16(&data[0]);
+    begin_feedback_write(feedback);
+    feedback->emcy_rx_count++;
+    feedback->last_emcy_ms = now_ms;
+    if (error_code != 0U) {
+        feedback->emcy_fault_count++;
+        feedback->last_emcy_fault_ms = now_ms;
+        feedback->last_emcy_fault_code = error_code;
+        feedback->last_emcy_fault_register = data[2];
+        feedback->last_emcy_fault_bit = data[3];
+        feedback->last_emcy_fault_info = canopen_read_le_u32_exact(&data[4]);
+    }
+    end_feedback_write(feedback);
+}
+
 static uint16_t find_free_canopen_rx_slot(CO_CANmodule_t *module, uint16_t start_index)
 {
     if (module == NULL || module->rxArray == NULL) {
@@ -2534,6 +2600,8 @@ static void register_bus_tpdo_observers(canopen_master_service_t *service)
     service->snapshot.tpdo1_observer_registered_mask = 0U;
     service->snapshot.steer_tpdo_observer_error_mask = 0U;
     service->snapshot.steer_tpdo_observer_ready = false;
+    service->snapshot.heartbeat_observer_registered = false;
+    service->snapshot.emcy_observer_registered = false;
 
     uint16_t slot = find_free_canopen_rx_slot(co->CANmodule, 0U);
     if (slot == 0xFFFFU) {
@@ -2614,6 +2682,25 @@ static void register_bus_tpdo_observers(canopen_master_service_t *service)
         if (heartbeat_result != CO_ERROR_NO) {
             service->snapshot.tpdo_observer_registration_error_count++;
         }
+    }
+
+    slot = find_free_canopen_rx_slot(co->CANmodule, 0U);
+    if (slot != 0xFFFFU) {
+        CO_ReturnError_t emcy_result = CO_CANrxBufferInit(
+            co->CANmodule,
+            slot,
+            (uint16_t)CANOPEN_MASTER_EMCY_BASE,
+            CANOPEN_MASTER_EMCY_RANGE_MASK,
+            false,
+            service,
+            emcy_rx_callback);
+        service->snapshot.emcy_observer_registered =
+            emcy_result == CO_ERROR_NO;
+        if (emcy_result != CO_ERROR_NO) {
+            service->snapshot.tpdo_observer_registration_error_count++;
+        }
+    } else {
+        service->snapshot.tpdo_observer_registration_error_count++;
     }
 }
 

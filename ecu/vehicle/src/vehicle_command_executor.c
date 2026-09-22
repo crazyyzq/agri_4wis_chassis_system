@@ -278,6 +278,10 @@ static void update_executor_lift_hydraulic_diagnostics(vehicle_executor_state_t 
         s_runtime.lift_hydraulic.lift_interpolation_failure_count;
     executor->lift_interpolation_recovery_count =
         s_runtime.lift_hydraulic.lift_interpolation_recovery_count;
+    executor->lift_post_sync_feedback_retry_count =
+        s_runtime.lift_hydraulic.lift_post_sync_feedback_retry_count;
+    executor->lift_post_sync_feedback_timeout_count =
+        s_runtime.lift_hydraulic.lift_post_sync_feedback_timeout_count;
     executor->lift_running_spread_warning_count =
         s_runtime.lift_hydraulic.lift_running_spread_warning_count;
     executor->lift_leveling_entry_count =

@@ -58,6 +58,8 @@ typedef struct {
     uint32_t lift_interpolation_failure_count;
     uint32_t lift_interpolation_recovery_count;
     uint32_t lift_starvation_recovery_count;
+    uint32_t lift_post_sync_feedback_retry_count;
+    uint32_t lift_post_sync_feedback_timeout_count;
     uint32_t lift_running_spread_warning_count;
     uint32_t lift_hold_count;
     uint32_t lift_leveling_entry_count;
@@ -99,8 +101,12 @@ typedef struct {
     uint32_t lift_settle_sample_ms;
     uint32_t lift_settle_stable_since_ms;
     uint32_t lift_last_stream_step_ms;
+    uint32_t lift_target_group_submit_ms;
+    uint32_t lift_target_group_tpdo0_baseline_count[ECU_WHEEL_COUNT];
     uint32_t lift_level_alignment_sample_count;
     uint32_t lift_level_alignment_sample_index;
+    uint32_t lift_starvation_candidate_since_ms;
+    uint32_t lift_emcy_fault_count_seen[ECU_WHEEL_COUNT];
     uint32_t last_pump_velocity_ms;
     uint32_t lift_progress_timestamp_ms[ECU_WHEEL_COUNT];
     int32_t lift_actual_position_counts[ECU_WHEEL_COUNT];
@@ -119,6 +125,7 @@ typedef struct {
     int32_t lift_running_spread_counts;
     int32_t lift_max_running_spread_counts;
     int32_t lift_level_target_position_counts;
+    int32_t lift_governor_error_hold_counts;
     int32_t last_pump_velocity_units;
     int32_t pump_active_velocity_units;
     int32_t pump_actual_velocity_units;
@@ -153,10 +160,13 @@ typedef struct {
     bool lift_setup_sdo_queued;
     bool lift_setup_enable_operation;
     bool lift_preload_group_pending;
+    bool lift_target_group_feedback_pending;
     bool lift_settle_initialized;
     bool lift_level_target_valid;
     bool lift_start_with_leveling;
     bool lift_prepared_disabled;
+    bool lift_full_setup_required;
+    bool lift_restart_requires_neutral;
     vehicle_actuator_command_t last_lift_command;
     ecu_device_apply_result_t last_result;
 } lift_hydraulic_device_state_t;

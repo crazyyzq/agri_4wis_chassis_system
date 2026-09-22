@@ -83,7 +83,7 @@ def test_steering_remote_follow_uses_latest_target_trajectory_not_raw_jitter(roo
         "ECU_CANOPEN_STEER_TARGET_DECEL_COUNTS_PER_SEC2",
         "ECU_CANOPEN_STEER_TARGET_REVERSAL_DECEL_COUNTS_PER_SEC2",
         "ECU_CANOPEN_STEER_TARGET_VELOCITY_SETTLE_COUNTS_PER_SEC",
-        "ECU_CANOPEN_STEER_TARGET_RATE_LARGE_COUNTS_PER_SEC         (500000)",
+        "ECU_CANOPEN_STEER_TARGET_RATE_LARGE_COUNTS_PER_SEC         (1500000)",
     ]:
         assert token in config_h, token
     cache_fn = motion_c.split("static bool cache_latest_steer_target", 1)[1].split(
@@ -1638,11 +1638,13 @@ def test_steer_only_commissioning_uses_direct_steer_targets(root: pathlib.Path) 
     assert "#define ECU_REMOTE_MAX_STEER_DEG          (50.0f)" in config_h
     assert "#define ECU_STEER_MOTOR_MAX_RPM                      (3000.0f)" in config_h
     assert "#define ECU_STEER_MAX_POSITION_COUNTS_PER_SEC        (500000)" in config_h
+    assert "#define ECU_STEER_COMMAND_TARGET_MAX_COUNTS_PER_SEC  (1500000)" in config_h
     assert "#define ECU_STEER_PROFILE_VELOCITY_UNITS_FROM_RPM    (5000000)" in config_h
     assert "#define ECU_SERVO_MOTION_MAX_RPM                     (3000.0f)" in config_h
-    assert "#define ECU_CANOPEN_STEER_TARGET_ACCEL_LARGE_COUNTS_PER_SEC2       (500000)" in config_h
+    assert "#define ECU_CANOPEN_STEER_TARGET_ACCEL_LARGE_COUNTS_PER_SEC2       (3000000)" in config_h
     assert "#define ECU_DRIVE_MOTOR_MAX_RPM                      ECU_SERVO_MOTION_MAX_RPM" in config_h
-    assert "ECU_CANOPEN_STEER_TARGET_RATE_LARGE_COUNTS_PER_SEC <= ECU_STEER_MAX_POSITION_COUNTS_PER_SEC" in config_h
+    assert "ECU_CANOPEN_STEER_TARGET_RATE_LARGE_COUNTS_PER_SEC <= ECU_STEER_COMMAND_TARGET_MAX_COUNTS_PER_SEC" in config_h
+    assert "physical steering profile acceleration/deceleration must remain <= 50 motor-rps^2" in config_h
     assert "#define ECU_DRIVE_GEAR_REDUCTION                     (86.6f)" in config_h
     assert "#define ECU_STEER_GEAR_REDUCTION                     (490.0f)" in config_h
     assert "apply_commissioning_steer_only_direct_targets" in command_arbiter_c
@@ -2559,8 +2561,8 @@ def test_can3_lift_interpolation_uses_feedback_and_sync_rpdo2(root: pathlib.Path
         "ECU_CANOPEN_LIFT_INTERPOLATION_PERIOD_MS",
         "ECU_LIFT_SHORTEST_POSITION_COUNTS",
         "ECU_LIFT_LONGEST_POSITION_COUNTS",
-        "ECU_REMOTE_CLEARANCE_UP_PER_MILLE_MIN",
-        "ECU_REMOTE_CLEARANCE_DOWN_PER_MILLE_MAX",
+        "ECU_REMOTE_CLEARANCE_EXTEND_PER_MILLE_MAX",
+        "ECU_REMOTE_CLEARANCE_RETRACT_PER_MILLE_MIN",
     ]:
         assert token in config_h
 
@@ -2604,11 +2606,11 @@ def test_can3_lift_interpolation_uses_feedback_and_sync_rpdo2(root: pathlib.Path
     assert "out->target_height_mm = ECU_REMOTE_MAX_HEIGHT_TARGET_MM" in arbiter_c
     assert "out->target_height_mm = ECU_REMOTE_MIN_HEIGHT_TARGET_MM" in arbiter_c
     physical_up_block = arbiter_c.split(
-        "remote->clearance_per_mille <= ECU_REMOTE_CLEARANCE_DOWN_PER_MILLE_MAX",
+        "remote->clearance_per_mille <= ECU_REMOTE_CLEARANCE_EXTEND_PER_MILLE_MAX",
         1,
     )[1].split("} else if", 1)[0]
     physical_down_block = arbiter_c.split(
-        "remote->clearance_per_mille >= ECU_REMOTE_CLEARANCE_UP_PER_MILLE_MIN",
+        "remote->clearance_per_mille >= ECU_REMOTE_CLEARANCE_RETRACT_PER_MILLE_MIN",
         1,
     )[1].split("uint32_t hydraulic_valve_mask", 1)[0]
     assert "right stick up   -> extend legs toward 490 mm" in physical_up_block
@@ -2701,7 +2703,7 @@ def test_can3_lift_direction_change_clears_buffer_outside_operation_enabled(
     assert "CANOPEN_MASTER_PDO_PHASE_LIFT_INTERPOLATION_TRIGGER" in lift_c
     assert "SERVO_DRIVE_CONTROL_ENABLE_OPERATION" in lift_c
     assert "state->lift_requested_direction !=" in lift_c
-    assert "ECU_LIFT_INTERPOLATION_TARGET_LEAD_COUNTS" in lift_c
+    assert "progress_stalled" in lift_c
     assert "SERVO_DRIVE_CONTROL_DISABLE_VOLTAGE" in lift_c
     assert "state->lift_progress_initialized = false" in lift_c
     assert "ECU_LIFT_TARGET_REACHED_TOLERANCE_COUNTS" in config_h
@@ -2729,9 +2731,7 @@ def test_can3_lift_direction_change_clears_buffer_outside_operation_enabled(
     assert "#define ECU_LIFT_PROFILE_ACCEL_UNITS                (250000)" in config_h
     assert "ECU_LIFT_FOLLOWING_ERROR_WINDOW_COUNTS \\" in config_h
     assert "(ECU_LIFT_MM_TO_COUNTS * 10.0f)" in config_h
-    assert "ECU_LIFT_INTERPOLATION_TARGET_LEAD_COUNTS \\" in config_h
-    assert "#define ECU_LIFT_INTERPOLATION_TARGET_LEAD_COUNTS \\" in config_h
-    assert "(ECU_LIFT_MM_TO_COUNTS * 2.5f)" in config_h
+    assert "feedback-governed target generation" in config_h
     assert "ECU_LIFT_FINAL_SPREAD_TOLERANCE_COUNTS \\" in config_h
     assert "(ECU_LIFT_MM_TO_COUNTS * 3.0f)" in config_h
     assert "ECU_LIFT_RUNNING_SPREAD_WARNING_COUNTS \\" in config_h
@@ -2744,7 +2744,9 @@ def test_can3_lift_direction_change_clears_buffer_outside_operation_enabled(
     assert "lift_remote_neutral_since_ms" not in lift_h
     assert "operator_neutral_requested" in lift_c
     assert "begin_lift_leveling(state, LIFT_INTERP_DIRECTION_HOLD)" not in lift_c
-    stopping = lift_c.split(
+    process = lift_c.split("static bool process_lift_interpolation", 1)[1]
+    process = process.split("static bool build_pump_velocity_request", 1)[0]
+    stopping = process.split(
         "LIFT_INTERPOLATION_STATE_STOPPING) {", 1
     )[1].split(
         "LIFT_INTERPOLATION_STATE_STARVATION_CLEARING", 1
@@ -2858,7 +2860,7 @@ def test_can3_lift_setup_uses_sdo_completion_not_sparse_tpdo1_as_hard_gate(
     helper = lift_c.split("static bool servo_setup_feedback_allows_ready", 1)[1]
     helper = helper.split("static bool lift_axes_setup_feedback_ready", 1)[0]
     assert "lack of a fresh TPDO1 is not by itself" in lift_c
-    assert "feedback.tpdo1_valid &&" in helper
+    assert "feedback.tpdo1_fresh &&" in helper
     assert "feedback.fault_latched != 0U" in helper
     assert "0x162F" in helper
     assert "feedback.statusword" not in helper
@@ -2901,9 +2903,13 @@ def test_can3_lift_clears_vendor_fault_and_recovers_without_transport_reset(
     running = running.split("static bool queue_lift_interpolation_trigger", 1)[0]
     fault_block = running.split("state->lift_axis_fault_mask != 0U", 1)[1]
     fault_block = fault_block.split("if (state->lift_feedback_missing_since_ms", 1)[0]
-    assert "SERVO_DRIVE_CONTROL_DISABLE_VOLTAGE" in fault_block
-    assert "LIFT_INTERPOLATION_STATE_STOPPING" in fault_block
+    assert "queue_lift_axis_fault_disable" in fault_block
     assert "recover_lift_transport_state" not in fault_block
+    fault_disable = lift_c.split("static bool queue_lift_axis_fault_disable", 1)[1]
+    fault_disable = fault_disable.split("static void reset_lift_motion_state", 1)[0]
+    assert "SERVO_DRIVE_CONTROL_DISABLE_VOLTAGE" in fault_disable
+    assert "LIFT_INTERPOLATION_STATE_STOPPING" in fault_disable
+    assert "recover_lift_transport_state" not in fault_disable
 
 
 def test_can3_lift_setup_failure_retries_without_reinitializing_can_controller(
@@ -2962,7 +2968,8 @@ def test_can3_lift_progress_stall_soft_recovers_without_axis_disable(
     lift_c = read(root, "ecu/devices/src/lift_hydraulic_device.c")
 
     stall_block = lift_c.split(
-        "if (lift_progress_stalled(state, command_target_position_counts, now_ms))",
+        "const bool progress_stalled =\n"
+        "        lift_progress_stalled(state, command_target_position_counts, now_ms);",
         1,
     )[1].split("if (!state->lift_targets_initialized)", 1)[0]
     assert "visible jerk" in stall_block
@@ -2973,9 +2980,14 @@ def test_can3_lift_progress_stall_soft_recovers_without_axis_disable(
     assert "SERVO_DRIVE_CONTROL_DISABLE_VOLTAGE" not in stall_block
     assert "LIFT_INTERPOLATION_STATE_STOPPING" not in stall_block
     assert "state->lift_recovery_not_before_ms" not in stall_block
+    assert "const bool starvation_candidate" in lift_c
+    starvation_block = lift_c.split(
+        "const bool starvation_candidate", 1
+    )[1].split("if (starvation_candidate)", 1)[0]
+    assert "progress_stalled" in starvation_block
 
 
-def test_can3_lift_uses_script_equivalent_common_trajectory_after_triggered_alignment(
+def test_can3_lift_uses_coherent_progress_from_each_measured_origin(
     root: pathlib.Path,
 ) -> None:
     config_h = read(root, "ecu/config/include/ecu_config.h")
@@ -2983,19 +2995,18 @@ def test_can3_lift_uses_script_equivalent_common_trajectory_after_triggered_alig
     lift_c = read(root, "ecu/devices/src/lift_hydraulic_device.c")
 
     assert "#define ECU_CANOPEN_LIFT_PRELOAD_POINTS           (3U)" in config_h
-    assert "(ECU_LIFT_MM_TO_COUNTS * 2.5f)" in config_h.split(
-        "#define ECU_LIFT_INTERPOLATION_TARGET_LEAD_COUNTS", 1
-    )[1].split("#define ECU_LIFT_TARGET_REACHED_TOLERANCE_COUNTS", 1)[0]
+    assert "ECU_LIFT_INTERPOLATION_SPEED_COUNTS_PER_SEC" in config_h
     assert "ECU_LIFT_SYNC_CORRECTION_GAIN_NUMERATOR" not in config_h
     assert "ECU_LIFT_SYNC_CORRECTION_MAX_COUNTS" not in config_h
     assert "LIFT_INTERPOLATION_STATE_LEVELING" in lift_h
     assert "LIFT_INTERPOLATION_STATE_STARVATION_CLEARING" in lift_h
     assert "lift_stream_total_distance_counts" in lift_h
     assert "state->lift_common_target_position_counts" in lift_c
-    assert "target_positions[leg] =\n            state->lift_common_target_position_counts" in lift_c
+    assert "distance * progress / total" in lift_c
+    assert "state->lift_common_target_position_counts = target_positions[0]" in lift_c
     assert "lift_feedback_governed_speed_counts_per_sec" in lift_c
     assert "lift_common_following_error_counts" in lift_c
-    assert "lift_axes_near_zero_for_starvation" in lift_c
+    assert "lift_progress_stalled(state, command_target_position_counts, now_ms)" in lift_c
     assert "SERVO_DRIVE_CONTROL_ENABLE_OPERATION,\n                LIFT_INTERPOLATION_STATE_STARVATION_CLEARING" in lift_c
     settling = lift_c.split(
         "LIFT_INTERPOLATION_STATE_SETTLING", 2
@@ -3003,7 +3014,7 @@ def test_can3_lift_uses_script_equivalent_common_trajectory_after_triggered_alig
     assert "LIFT_INTERPOLATION_STATE_PRELOADING" in settling
     assert "state->lift_start_with_leveling" in settling
     assert (
-        "Preload/re-prime points must hold each axis at its own fresh measured"
+        "Preload each measured origin."
         in lift_c
     )
     assert (
@@ -3015,7 +3026,56 @@ def test_can3_lift_uses_script_equivalent_common_trajectory_after_triggered_alig
         "LIFT_INTERPOLATION_STATE_TRIGGERING", 2
     )[2].split("LIFT_INTERPOLATION_STATE_RUNNING", 1)[0]
     assert "state->lift_start_with_leveling" in triggering
-    assert "begin_lift_leveling(state, requested_direction)" in triggering
+    assert "begin_lift_leveling(state," in triggering
+    assert "command_target_position_counts" in triggering
+
+
+def test_can3_lift_waits_for_post_sync_feedback_before_advancing_target(
+    root: pathlib.Path,
+) -> None:
+    """ECU must mirror the smooth script's RPDO2/SYNC/TPDO0 point barrier."""
+
+    lift_h = read(root, "ecu/devices/include/lift_hydraulic_device.h")
+    lift_c = read(root, "ecu/devices/src/lift_hydraulic_device.c")
+    monitor_c = read(root, "ecu/diag/src/runtime_monitor.c")
+
+    for token in [
+        "lift_target_group_tpdo0_baseline_count",
+        "lift_target_group_feedback_pending",
+        "lift_post_sync_feedback_retry_count",
+        "lift_post_sync_feedback_timeout_count",
+    ]:
+        assert token in lift_h, token
+
+    barrier = lift_c.split(
+        "static bool lift_target_group_feedback_barrier", 1
+    )[1].split("static bool queue_lift_interpolation_group", 1)[0]
+    for token in [
+        "feedback.tpdo0_rx_count ==",
+        "state->lift_target_group_tpdo0_baseline_count[leg]",
+        "state->lift_target_position_counts",
+        "ECU_CANOPEN_LIFT_POST_SYNC_RETRY_MS",
+        "original_baseline_count",
+        "ECU_CANOPEN_LIFT_FEEDBACK_TIMEOUT_MS",
+        "recover_lift_transport_state",
+    ]:
+        assert token in barrier, token
+
+    running = lift_c.split(
+        "static bool queue_lift_interpolation_group", 1
+    )[1].split("static void begin_lift_leveling", 1)[0]
+    leveling = lift_c.split(
+        "static bool queue_lift_leveling_group", 1
+    )[1].split("static bool queue_lift_interpolation_trigger", 1)[0]
+    assert "lift_target_group_feedback_barrier" in running
+    assert "lift_target_group_feedback_barrier" in leveling
+    preloading = lift_c.split(
+        "LIFT_INTERPOLATION_STATE_PRELOADING) {", 1
+    )[1].split("LIFT_INTERPOLATION_STATE_TRIGGERING) {", 1)[0]
+    assert preloading.index("lift_target_group_feedback_barrier") < preloading.index(
+        "lift_preload_points_completed++"
+    )
+    assert "fb_retry=%lu fb_timeout=%lu" in monitor_c
 
 
 def test_can3_lift_neutral_during_setup_runs_disable_setup_before_stopped(
@@ -3090,7 +3150,7 @@ def test_can3_lift_stationary_preload_bypasses_motion_direction_gate(
     )
 
 
-def test_can3_lift_directional_prealign_matches_fixed_script_smoothstep(
+def test_can3_lift_directional_prealign_uses_fixed_q30_endpoint_and_settle_gate(
     root: pathlib.Path,
 ) -> None:
     lift_h = read(root, "ecu/devices/include/lift_hydraulic_device.h")
@@ -3100,17 +3160,38 @@ def test_can3_lift_directional_prealign_matches_fixed_script_smoothstep(
         "lift_level_alignment_sample_count",
         "lift_level_alignment_sample_index",
         "lift_level_origin_position_counts",
+        "lift_governor_error_hold_counts",
     ]:
         assert token in lift_h, token
     assert "lift_directional_alignment_target" in lift_c
-    assert "smoothstep(i/n)" in lift_c
-    assert "No measured\n * feedback is fed back into the point generator" in lift_c
+    assert "Q30 staged" in lift_c
+    align_fn = lift_c.split(
+        "static int32_t lift_directional_alignment_target", 1
+    )[1].split("static int32_t approach_zero", 1)[0]
+    for token in [
+        "q30_one",
+        "time_q30",
+        "time_squared_q30",
+        "smoothstep_q30",
+        "state->lift_level_target_position_counts",
+    ]:
+        assert token in align_fn, token
+    assert "common_translation" not in align_fn
     leveling = lift_c.split("static bool queue_lift_leveling_group", 1)[1].split(
         "static bool build_pump_velocity_request", 1
     )[0]
     assert "resume_direction != LIFT_INTERP_DIRECTION_HOLD" in leveling
     assert "lift_directional_alignment_target(state, leg)" in leveling
     assert "lift_level_alignment_sample_index++" in leveling
+    assert "lift_directional_alignment_feedback_stable" in leveling
+    assert "ECU_LIFT_PREALIGN_STABLE_SAMPLES" in leveling
+    assert leveling.index("lift_target_group_feedback_barrier") < leveling.index(
+        "resume_lift_stream_after_leveling"
+    )
+    resume = lift_c.split(
+        "static void resume_lift_stream_after_leveling", 1
+    )[1].split("static bool queue_lift_leveling_group", 1)[0]
+    assert "state->lift_stream_velocity_counts_per_sec = 0;" in resume
 
 
 def test_can3_lift_new_reducer_immediate_neutral_stop_and_range_direction_contract(
@@ -3950,7 +4031,7 @@ def test_cpu0_realtime_can_tasks_preempt_diagnostics(root: pathlib.Path) -> None
         '{ "remote", ECU_CPU0_REMOTE_PERIOD_MS, 28U, 1536U }',
         '{ "vehicle", ECU_CPU0_CONTROL_PERIOD_MS, 27U, 1536U }',
         '{ "can1_power", ECU_CPU0_POWER_PERIOD_MS, 22U, 1024U }',
-        '{ "can3_lift", ECU_CPU0_LIFT_HYD_PERIOD_MS, 24U, 1536U }',
+        '{ "can3_lift", ECU_CPU0_LIFT_HYD_PERIOD_MS, 29U, 1536U }',
         '{ "io", ECU_CPU0_IO_PERIOD_MS, 16U, 1024U }',
         '{ "diag", ECU_CPU0_DIAG_PERIOD_MS, 8U, 2048U }',
     ]

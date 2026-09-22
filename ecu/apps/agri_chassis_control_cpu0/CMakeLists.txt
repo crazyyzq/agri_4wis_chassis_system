@@ -63,6 +63,12 @@ sdk_compile_definitions("-DCO_CONFIG_PDO=${ECU_CANOPEN_MASTER_PDO_CONFIG}")
 sdk_compile_definitions("-DCO_CONFIG_FIFO=(CO_CONFIG_FIFO_ENABLE)")
 sdk_compile_definitions("-DCO_CONFIG_NMT=0x3002")
 sdk_compile_definitions("-DCO_CONFIG_SDO_CLI=(CO_CONFIG_SDO_CLI_ENABLE|CO_CONFIG_SDO_CLI_SEGMENTED)")
+# The ECU is a fixed-network master and does not use CANopen TIME or LSS.
+# Disabling both saves two HPM6750 hardware RX filters; CAN2 then has room for
+# TPDO0, eight exact TPDO1 filters, heartbeat and remote EMCY within the
+# controller's immutable 16-filter limit.
+sdk_compile_definitions("-DCO_CONFIG_TIME=0")
+sdk_compile_definitions("-DCO_CONFIG_LSS=0")
 sdk_ld_options("-Wl,--wrap=hpm_can_send")
 sdk_ld_options("-Wl,--wrap=CO_CANsend")
 sdk_ld_options("-lm")

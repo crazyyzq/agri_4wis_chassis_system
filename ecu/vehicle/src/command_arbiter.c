@@ -319,7 +319,7 @@ static void apply_track_adjust_drive_assist(vehicle_actuator_command_t *out,
         return;
     }
 
-    /* This helper only expresses the configured assist-current intent.  The
+    /* This helper only expresses the configured assist-current intent. The
      * executor clears these currents until CAN3 reports that one of the
      * track-width valves is actually energized, preventing a wheel from
      * pushing a closed hydraulic circuit.
@@ -327,7 +327,8 @@ static void apply_track_adjust_drive_assist(vehicle_actuator_command_t *out,
     out->brake_release = true;
     for (uint32_t wheel = 0U; wheel < ECU_WHEEL_COUNT; ++wheel) {
         float outward_sign = track_config->assist_torque_sign[wheel];
-        int16_t configured_current_10ma = track_config->assist_current_10ma[wheel];
+        int16_t configured_current_10ma =
+            track_config->assist_current_10ma[wheel];
         if (configured_current_10ma < 0) {
             configured_current_10ma = (int16_t)-configured_current_10ma;
         }
@@ -359,14 +360,13 @@ static void apply_remote_adjust_command(const remote_control_request_t *remote,
     out->lift_request = VEHICLE_LIFT_REQUEST_NEUTRAL_STOP;
 
     if (remote_adjust_state_allows_clearance(remote->adjust_state) &&
-        remote->clearance_per_mille <= ECU_REMOTE_CLEARANCE_DOWN_PER_MILLE_MAX) {
+        remote->clearance_per_mille <= ECU_REMOTE_CLEARANCE_EXTEND_PER_MILLE_MAX) {
         /* Ground-clearance adjustment is an electric four-leg CAN3 servo
          * function, not a hydraulic-valve function.
          *
-         * Field verification on the installed receiver shows the right-stick
-         * vertical channel is inverted after SBUS-to-per-mille normalization:
-         * physical stick up is negative, and physical stick down is positive.
-         * The operator-facing rule is therefore:
+         * The installed transmitter contract is explicit: right-stick up is
+         * about 1050 ppm and normalizes negative; right-stick down is about
+         * 1950 ppm and normalizes positive.  The operator-facing rule is:
          *
          *   right stick up   -> extend legs toward 490 mm
          *   right stick down -> retract legs toward 10 mm
@@ -376,7 +376,7 @@ static void apply_remote_adjust_command(const remote_control_request_t *remote,
         out->target_height_mm = ECU_REMOTE_MAX_HEIGHT_TARGET_MM;
         out->lift_request = VEHICLE_LIFT_REQUEST_EXTEND;
     } else if (remote_adjust_state_allows_clearance(remote->adjust_state) &&
-               remote->clearance_per_mille >= ECU_REMOTE_CLEARANCE_UP_PER_MILLE_MIN) {
+               remote->clearance_per_mille >= ECU_REMOTE_CLEARANCE_RETRACT_PER_MILLE_MIN) {
         height_rate = -ECU_REMOTE_MAX_HEIGHT_RATE_MM_S;
         out->target_height_mm = ECU_REMOTE_MIN_HEIGHT_TARGET_MM;
         out->lift_request = VEHICLE_LIFT_REQUEST_RETRACT;

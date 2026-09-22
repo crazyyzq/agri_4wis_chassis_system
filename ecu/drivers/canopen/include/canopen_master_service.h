@@ -155,6 +155,15 @@ typedef struct {
     uint32_t tpdo1_rx_count;
     uint32_t malformed_tpdo_count;
     uint32_t unexpected_tpdo_count;
+    uint32_t emcy_rx_count;
+    uint32_t emcy_fault_count;
+    uint32_t malformed_emcy_count;
+    uint32_t last_emcy_ms;
+    uint32_t last_emcy_fault_ms;
+    uint32_t last_emcy_fault_info;
+    uint16_t last_emcy_fault_code;
+    uint8_t last_emcy_fault_register;
+    uint8_t last_emcy_fault_bit;
     int32_t actual_position_counts; /* Actual position, count units from the drive. */
     int32_t actual_velocity_units;  /* Actual velocity, vendor velocity units. */
     uint32_t fault_latched;         /* Vendor latched-fault word. */
@@ -264,6 +273,7 @@ typedef struct {
     uint16_t can_rx_error_count;
     uint8_t can_state;
     bool heartbeat_observer_registered;
+    bool emcy_observer_registered;
     uint8_t tpdo0_observer_registered_mask;
     uint8_t tpdo1_observer_registered_mask;
     uint8_t steer_tpdo_observer_error_mask;

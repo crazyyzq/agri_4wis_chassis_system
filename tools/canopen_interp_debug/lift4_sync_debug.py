@@ -100,6 +100,7 @@ ACTUAL_CURRENT_AMPS_PER_UNIT = 0.01
 # Keeping separate conversion factors prevents a 100x acceleration error.
 CANOPEN_PROFILE_VELOCITY_SCALE = 10.0
 CANOPEN_PROFILE_ACCELERATION_SCALE = 0.1
+TRANSIENT_SDO_ABORTS = frozenset((0x05040000, 0x05040001))
 
 
 @dataclass
@@ -169,17 +170,31 @@ class Lift4SyncDebug:
             )
         return result
 
-    def receive_expected(self, can_id: int) -> bytes:
-        for index, (cached_id, data) in enumerate(self.rx_cache):
-            if cached_id == can_id:
-                self.rx_cache.pop(index)
+    def receive_expected(self, can_id: int, index: int,
+                         subindex: int) -> bytes:
+        """Return the SDO response for this exact object.
+
+        TPDO traffic and delayed responses from a previously halted ECU can
+        share the same receive queue.  Matching only the response COB-ID lets
+        an old abort response get attributed to the next SDO request.
+        """
+        def matches(data: bytes) -> bool:
+            return len(data) >= 4 and data[1] == (index & 0xFF) and \
+                data[2] == ((index >> 8) & 0xFF) and data[3] == subindex
+
+        for cache_index, (cached_id, data) in enumerate(self.rx_cache):
+            if cached_id == can_id and matches(data):
+                self.rx_cache.pop(cache_index)
                 return data
         deadline = time.monotonic() + self.timeout_ms / 1000.0
         while time.monotonic() < deadline:
             for received_id, data in self.receive_raw(20):
-                if received_id == can_id:
+                if received_id == can_id and matches(data):
                     return data
-                self.rx_cache.append((received_id, data))
+                # Keep only unmatched SDO responses.  Caching every TPDO
+                # forever can starve this bench tool during a long run.
+                if 0x580 <= received_id <= 0x5FF:
+                    self.rx_cache.append((received_id, data))
         raise TimeoutError(f"timeout waiting for 0x{can_id:03X}")
 
     @staticmethod
@@ -195,19 +210,30 @@ class Lift4SyncDebug:
 
     def sdo_write(self, node: int, index: int, subindex: int, size: int,
                   value: int, signed: bool = False) -> None:
-        self.send(
-            0x600 + node,
-            self.sdo_payload(index, subindex, size, value, signed=signed),
-        )
-        response = self.receive_expected(0x580 + node)
-        if len(response) != 8:
-            raise RuntimeError(f"short SDO response Node{node}")
-        if response[0] == 0x80:
-            abort = int.from_bytes(response[4:8], "little")
-            raise RuntimeError(
-                f"SDO abort Node{node} 0x{index:04X}:{subindex} "
-                f"code=0x{abort:08X}"
+        for attempt in range(3):
+            self.send(
+                0x600 + node,
+                self.sdo_payload(index, subindex, size, value, signed=signed),
             )
+            try:
+                response = self.receive_expected(0x580 + node, index, subindex)
+            except TimeoutError:
+                if attempt == 2:
+                    raise
+                time.sleep(0.03)
+                continue
+            if len(response) != 8:
+                raise RuntimeError(f"short SDO response Node{node}")
+            if response[0] == 0x80:
+                abort = int.from_bytes(response[4:8], "little")
+                if abort not in TRANSIENT_SDO_ABORTS or attempt == 2:
+                    raise RuntimeError(
+                        f"SDO abort Node{node} 0x{index:04X}:{subindex} "
+                        f"code=0x{abort:08X}"
+                    )
+                time.sleep(0.03)
+                continue
+            break
         expected = bytes(
             [0x60, index & 0xFF, (index >> 8) & 0xFF, subindex, 0, 0, 0, 0]
         )
@@ -231,19 +257,31 @@ class Lift4SyncDebug:
         self.buffer_status_after_clear[node] = buffer_status
 
     def sdo_read(self, node: int, index: int, subindex: int) -> tuple[int, int]:
-        self.send(
-            0x600 + node,
-            bytes([0x40, index & 0xFF, (index >> 8) & 0xFF, subindex, 0, 0, 0, 0]),
-        )
-        response = self.receive_expected(0x580 + node)
-        if len(response) != 8:
-            raise RuntimeError(f"short SDO response Node{node}")
-        if response[0] == 0x80:
-            abort = int.from_bytes(response[4:8], "little")
-            raise RuntimeError(
-                f"SDO abort Node{node} 0x{index:04X}:{subindex} "
-                f"code=0x{abort:08X}"
+        for attempt in range(3):
+            self.send(
+                0x600 + node,
+                bytes([0x40, index & 0xFF, (index >> 8) & 0xFF, subindex,
+                       0, 0, 0, 0]),
             )
+            try:
+                response = self.receive_expected(0x580 + node, index, subindex)
+            except TimeoutError:
+                if attempt == 2:
+                    raise
+                time.sleep(0.03)
+                continue
+            if len(response) != 8:
+                raise RuntimeError(f"short SDO response Node{node}")
+            if response[0] == 0x80:
+                abort = int.from_bytes(response[4:8], "little")
+                if abort not in TRANSIENT_SDO_ABORTS or attempt == 2:
+                    raise RuntimeError(
+                        f"SDO abort Node{node} 0x{index:04X}:{subindex} "
+                        f"code=0x{abort:08X}"
+                    )
+                time.sleep(0.03)
+                continue
+            break
         size_by_command = {0x4F: 1, 0x4B: 2, 0x43: 4}
         size = size_by_command.get(response[0])
         if size is None:
@@ -263,9 +301,11 @@ class Lift4SyncDebug:
         therefore preserves the established absolute position reference.
         """
         latched_fault, _ = self.sdo_read(node, 0x2183, 0x00)
-        statusword, _ = self.sdo_read(node, 0x6041, 0x00)
-        cia402_fault_active = (statusword & 0x0008) != 0
-        if latched_fault == 0 and not cia402_fault_active:
+        # The installed BC/BC2 statusword uses bit 3 in a vendor-specific
+        # way while the drive is in interpolation/quick-stop transitions.
+        # 0x2183 is the documented hard-fault latch and is the same source
+        # used by the ECU; do not manufacture a fault-reset edge from 6041.
+        if latched_fault == 0:
             return
         if latched_fault != 0:
             self.sdo_write(node, 0x2183, 0x00, 4, latched_fault)
@@ -296,7 +336,6 @@ class Lift4SyncDebug:
                 )
             if (
                 remaining_fault == 0
-                and (remaining_statusword & 0x0008) == 0
             ):
                 self.sdo_write(node, 0x6040, 0x00, 2, 0x0006)
                 return
@@ -369,13 +408,24 @@ class Lift4SyncDebug:
         # interpolation buffer.  Clearing after 0x0006 can leave queued points
         # from a previous interpolation error active in these drives.
         for node in self.nodes:
-            self.send(NMT_COB_ID, bytes([0x01, node]))
+            # The BC2 firmware rejects the CiA-402 controlword SDO while the
+            # node is already operational (0x05040001).  Configure in
+            # Pre-operational, then start all four nodes together before the
+            # first RPDO/SYNC group.  This is not a node reset and preserves
+            # the absolute position reference.
+            self.send(NMT_COB_ID, bytes([0x80, node]))
             self.sdo_write(node, 0x6040, 0x00, 2, 0x0000)
         self.wait_axes_settled(stable_ms=300)
 
         for node in self.nodes:
             self.verify_pdo_contract(node)
             self.clear_drive_fault(node)
+            drive_status, _ = self.sdo_read(node, 0x1002, 0x00)
+            if (drive_status & 0xFF) != 0:
+                raise RuntimeError(
+                    f"Node{node} drive status 0x1002=0x{drive_status:08X}; "
+                    "check high-voltage supply, feedback and motor wiring"
+                )
             # Clear while disabled.  This preserves 0x6064 and the established
             # mechanical reference; it is not a node reset.
             self.clear_interpolation_buffer(node)
@@ -431,6 +481,17 @@ class Lift4SyncDebug:
                     "configured mechanical plausibility range"
                 )
             start_positions[node] = start_position
+
+        # Enter Operational only after all SDO configuration is complete.
+        # Starting the four nodes as one group avoids a staggered PDO window.
+        for node in self.nodes:
+            self.send(NMT_COB_ID, bytes([0x01, node]))
+            # The USB-CAN adapter can accept the next frame before a BC2 has
+            # applied the previous NMT state transition.  A short spacing is
+            # negligible here (configuration is one-shot) and prevents the
+            # last axis from remaining Pre-operational with no TPDO stream.
+            time.sleep(0.05)
+        time.sleep(0.1)
 
         # Apply switch-on and operation-enable as complete four-axis RPDO1
         # groups.  Serial SDO enabling releases the four holding brakes at

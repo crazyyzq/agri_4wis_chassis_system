@@ -104,7 +104,7 @@ static const ecu_task_descriptor_t s_cpu0_tasks[ECU_TASK_CPU0_COUNT] = {
     { "remote", ECU_CPU0_REMOTE_PERIOD_MS, 28U, 1536U },
     { "vehicle", ECU_CPU0_CONTROL_PERIOD_MS, 27U, 1536U },
     { "can1_power", ECU_CPU0_POWER_PERIOD_MS, 22U, 1024U },
-    { "can3_lift", ECU_CPU0_LIFT_HYD_PERIOD_MS, 24U, 1536U },
+    { "can3_lift", ECU_CPU0_LIFT_HYD_PERIOD_MS, 29U, 1536U },
     { "io", ECU_CPU0_IO_PERIOD_MS, 16U, 1024U },
     { "diag", ECU_CPU0_DIAG_PERIOD_MS, 8U, 2048U }
 };
@@ -557,6 +557,10 @@ static void build_runtime_monitor_snapshot(uint32_t now_ms,
         s_runtime.executor.lift_interpolation_failure_count;
     out->lift_interpolation_recovery_count =
         s_runtime.executor.lift_interpolation_recovery_count;
+    out->lift_post_sync_feedback_retry_count =
+        s_runtime.executor.lift_post_sync_feedback_retry_count;
+    out->lift_post_sync_feedback_timeout_count =
+        s_runtime.executor.lift_post_sync_feedback_timeout_count;
     out->lift_leveling_entry_count =
         s_runtime.executor.lift_leveling_entry_count;
     out->lift_leveling_complete_count =

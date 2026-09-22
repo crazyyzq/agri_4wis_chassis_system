@@ -155,7 +155,7 @@ Expected CPU0 periods:
 
 ```text
 safety 1 ms, CAN2 2 ms, remote 5 ms, vehicle 5 ms,
-CAN1 10 ms, CAN3 10 ms, IO 10 ms, diagnostics 100 ms
+CAN1 10 ms, CAN3 2 ms, IO 10 ms, diagnostics 100 ms
 ```
 
 - CAN2 task exclusively owns CAN2 PDO submission/completion, initialization and
@@ -191,15 +191,17 @@ CAN1 10 ms, CAN3 10 ms, IO 10 ms, diagnostics 100 ms
 
 Ground-clearance lift is electric Node9–12 motion; it does not start Node13.
 
-- Normal trajectory: 20 mm/s, 8 mm/s^2, three stationary preload points,
-  smooth direction-leading alignment, then one identical four-axis absolute
-  RPDO2 target + SYNC every 20 ms. The normal target look-ahead is 2.5 mm; a
-  feedback governor acts inside the 10 mm running following-error window.
+- Normal trajectory: 20 mm/s, 8 mm/s^2, three stationary preload points, then
+  one RPDO2 target per axis plus one SYNC every 20 ms. Each target is linearly
+  interpolated from that axis's fresh measured origin to the same endpoint, so
+  an uneven starting height never causes a step or a hidden alignment phase.
+  Runtime following-error and running-spread thresholds are diagnostic only;
+  they never throttle, reject or stop a live operator command.
 - A healthy Operation-Enabled group that consumes its interpolation buffers is
   re-primed without axis disable or node reset: clear the bit-4 trigger edge,
-  preload three fresh measured hold points, retrigger synchronously, align and
-  resume the latest common target. Final arrival/neutral disable still requires
-  position/spread <=3 mm and zero speed.
+  preload three fresh measured hold points, retrigger synchronously and resume
+  from each axis's measured origin. Final arrival/neutral disable still
+  requires position/spread <=3 mm and zero speed.
 - In HOME-center idle, drives may be configured while disabled. Switch-on and
   operation-enable use separate four-axis RPDO1 groups plus SYNC, avoiding
   sequential brake release.
@@ -210,8 +212,9 @@ Ground-clearance lift is electric Node9–12 motion; it does not start Node13.
   positions through the coherent four-axis enable/preload path.
 - Safety stop/high-voltage loss/stale command disables immediately; it does not
   wait for leveling.
-- During motion, spread up to the running warning threshold is corrected rather
-  than treated as an automatic stop. Final disable still requires <=3 mm.
+- During motion, position following error and axis spread are recorded for
+  diagnostics only; neither is an automatic stop or speed gate. Final disable
+  still requires <=3 mm and zero speed.
 - Below 10 mm, only extension toward the safe band is allowed. Above 490 mm,
   only retraction is allowed. Normal bidirectional control returns once all legs
   are inside 10–490 mm. Mixed low/high violations or mechanically implausible

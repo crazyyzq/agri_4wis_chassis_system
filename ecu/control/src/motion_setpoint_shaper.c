@@ -62,11 +62,11 @@ static int32_t abs_i32_saturating(int32_t value)
 
 static int32_t clamp_steering_velocity(int32_t velocity)
 {
-    if (velocity > ECU_STEER_MAX_POSITION_COUNTS_PER_SEC) {
-        return ECU_STEER_MAX_POSITION_COUNTS_PER_SEC;
+    if (velocity > ECU_STEER_COMMAND_TARGET_MAX_COUNTS_PER_SEC) {
+        return ECU_STEER_COMMAND_TARGET_MAX_COUNTS_PER_SEC;
     }
-    if (velocity < -ECU_STEER_MAX_POSITION_COUNTS_PER_SEC) {
-        return -ECU_STEER_MAX_POSITION_COUNTS_PER_SEC;
+    if (velocity < -ECU_STEER_COMMAND_TARGET_MAX_COUNTS_PER_SEC) {
+        return -ECU_STEER_COMMAND_TARGET_MAX_COUNTS_PER_SEC;
     }
     return velocity;
 }

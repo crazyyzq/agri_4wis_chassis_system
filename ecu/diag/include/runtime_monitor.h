@@ -135,6 +135,8 @@ typedef struct {
     uint32_t lift_interpolation_reject_count;
     uint32_t lift_interpolation_failure_count;
     uint32_t lift_interpolation_recovery_count;
+    uint32_t lift_post_sync_feedback_retry_count;
+    uint32_t lift_post_sync_feedback_timeout_count;
     uint32_t lift_running_spread_warning_count;
     uint32_t lift_leveling_entry_count;
     uint32_t lift_leveling_complete_count;

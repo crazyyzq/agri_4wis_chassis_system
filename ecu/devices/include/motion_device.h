@@ -231,6 +231,8 @@ typedef struct {
     bool track_assist_steer_approximately_ready;
     uint8_t track_assist_overspeed_mask;
     uint8_t track_assist_feedback_invalid_mask;
+    uint8_t track_assist_derate_level[ECU_WHEEL_COUNT];
+    uint32_t track_assist_derate_feedback_ms[ECU_WHEEL_COUNT];
     ecu_motion_mode_t presteer_mode;
     uint8_t presteer_missing_axis_mask;
     uint8_t track_assist_missing_axis_mask;

@@ -182,13 +182,9 @@ def test_track_width_assist_is_presteered_and_valve_gated(root: pathlib.Path) ->
 
     for token in [
         "ECU_REMOTE_TRACK_ASSIST_CENTER_EXIT_MS",
-        "ECU_TRACK_ASSIST_LEG1_CURRENT_10MA",
-        "ECU_TRACK_ASSIST_LEG2_CURRENT_10MA",
-        "ECU_TRACK_ASSIST_LEG3_CURRENT_10MA",
-        "ECU_TRACK_ASSIST_LEG4_CURRENT_10MA",
         "#define ECU_TRACK_ASSIST_LEG1_CURRENT_10MA           (2000)",
-        "#define ECU_TRACK_ASSIST_LEG2_CURRENT_10MA           (1500)",
-        "#define ECU_TRACK_ASSIST_LEG3_CURRENT_10MA           (1500)",
+        "#define ECU_TRACK_ASSIST_LEG2_CURRENT_10MA           (2000)",
+        "#define ECU_TRACK_ASSIST_LEG3_CURRENT_10MA           (2000)",
         "#define ECU_TRACK_ASSIST_LEG4_CURRENT_10MA           (500)",
         "#define ECU_TRACK_ASSIST_LEG1_OUTWARD_CURRENT_SIGN   (-1.0f)",
         "#define ECU_TRACK_ASSIST_LEG2_OUTWARD_CURRENT_SIGN   (1.0f)",
@@ -230,7 +226,12 @@ def test_track_width_assist_is_presteered_and_valve_gated(root: pathlib.Path) ->
     assert "static void apply_track_adjust_drive_assist" in arbiter_c
     assert "motion_setpoint_shape_drive_current_group" in motion_c
     assert "limit_track_assist_current_by_feedback" in motion_c
-    assert "ECU_TRACK_ASSIST_OVERSPEED_VELOCITY_UNITS" in motion_c
+    assert "track_assist_next_derate_level" in motion_c
+    assert "track_assist_apply_derate" in motion_c
+    assert "track_assist_derate_feedback_ms" in motion_c
+    assert "feedback.last_tpdo0_ms !=" in motion_c
+    assert "ECU_TRACK_ASSIST_DERATE_LEVEL4_VELOCITY_UNITS" in motion_c
+    assert "ECU_TRACK_ASSIST_DERATE_LEVEL4_DENOMINATOR" in motion_c
     assert "track_assist_overspeed_mask" in motion_c
     adjust_fn = arbiter_c.split("static void apply_remote_adjust_command", 1)[1].split(
         "static void inhibit_can2_motion_in_adjust_domain", 1
@@ -287,11 +288,33 @@ def test_track_width_assist_is_presteered_and_valve_gated(root: pathlib.Path) ->
         "build_drive_current_rpdo_request",
         "canopen_pdo_build_current_rpdo3",
         "MOTION_DRIVE_COMMAND_CURRENT",
+        "drive_output_allowed(command)",
         "drive_latest_command_kind",
         "track_assist_steer_approximately_ready",
         "ECU_TRACK_ASSIST_STEER_APPROX_TOLERANCE_COUNTS",
     ]:
         assert token in motion_c, token
+
+def test_steering_follow_is_50_hz_and_uses_full_small_angle_authority(
+    root: pathlib.Path,
+) -> None:
+    """Low-latency tuning must retain smooth braking and the 3000 rpm ceiling."""
+
+    config_h = read(root, "ecu/config/include/ecu_config.h")
+    for token in [
+        "#define ECU_CANOPEN_STEER_PDO_PERIOD_MS  (20U)",
+        "#define ECU_CANOPEN_STEER_TARGET_ERROR_FINE_COUNTS                 (12000)",
+        "#define ECU_CANOPEN_STEER_TARGET_RATE_FINE_COUNTS_PER_SEC          (500000)",
+        "#define ECU_CANOPEN_STEER_TARGET_RATE_SMALL_COUNTS_PER_SEC         (1000000)",
+        "#define ECU_CANOPEN_STEER_TARGET_RATE_MEDIUM_COUNTS_PER_SEC        (1500000)",
+        "#define ECU_CANOPEN_STEER_TARGET_ACCEL_FINE_COUNTS_PER_SEC2        (2000000)",
+        "#define ECU_CANOPEN_STEER_TARGET_REVERSAL_DECEL_COUNTS_PER_SEC2    (3000000)",
+        "#define ECU_STEER_COMMAND_TARGET_MAX_COUNTS_PER_SEC  (1500000)",
+        "#define ECU_STEER_MOTOR_MAX_RPM                      (3000.0f)",
+        "#define ECU_STEER_PROFILE_ACCEL_COUNTS_PER_SEC2                    (500000)",
+        "#define ECU_STEER_PROFILE_DECEL_COUNTS_PER_SEC2                    (500000)",
+    ]:
+        assert token in config_h, token
 
 
 def test_motion_control_generates_mode_specific_four_wheel_targets(root: pathlib.Path) -> None:
@@ -535,13 +558,14 @@ def test_can2_motion_uses_one_coherent_four_axis_setpoint_shaper(root: pathlib.P
 
 
 def test_steering_follow_units_and_limits_are_explicit(root: pathlib.Path) -> None:
-    """3000 rpm steering uses position count/s while 0x6081 retains 0.1 count/s."""
+    """Fast command following remains separate from the physical drive profile."""
 
     config_h = read(root, "ecu/config/include/ecu_config.h")
 
     for token in [
         "#define ECU_STEER_MOTOR_MAX_RPM                      (3000.0f)",
         "ECU_STEER_MAX_POSITION_COUNTS_PER_SEC",
+        "ECU_STEER_COMMAND_TARGET_MAX_COUNTS_PER_SEC",
         "ECU_STEER_PROFILE_VELOCITY_UNITS_FROM_RPM",
         "ECU_CANOPEN_STEER_TARGET_HOLD_COUNTS",
         "ECU_CANOPEN_STEER_TARGET_RATE_FINE_COUNTS_PER_SEC",
@@ -554,9 +578,11 @@ def test_steering_follow_units_and_limits_are_explicit(root: pathlib.Path) -> No
     ]:
         assert token in config_h, token
 
-    assert "(5000000)" in config_h
-    assert "(500000)" in config_h
-    assert "(350000)" in config_h
+    assert "#define ECU_STEER_PROFILE_VELOCITY_UNITS_FROM_RPM    (5000000)" in config_h
+    assert "#define ECU_STEER_MAX_POSITION_COUNTS_PER_SEC        (500000)" in config_h
+    assert "#define ECU_STEER_COMMAND_TARGET_MAX_COUNTS_PER_SEC  (1500000)" in config_h
+    assert "#define ECU_STEER_PROFILE_ACCEL_COUNTS_PER_SEC2                    (500000)" in config_h
+    assert "#define ECU_STEER_PROFILE_DECEL_COUNTS_PER_SEC2                    (500000)" in config_h
 
 
 def test_steering_profile_is_asynchronously_written_and_read_back(root: pathlib.Path) -> None:

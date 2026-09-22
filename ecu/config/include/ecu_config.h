@@ -52,7 +52,7 @@
 #define ECU_CPU0_REMOTE_PERIOD_MS        (5U)
 #define ECU_CPU0_CONTROL_PERIOD_MS       (5U)
 #define ECU_CPU0_POWER_PERIOD_MS         (10U)
-#define ECU_CPU0_LIFT_HYD_PERIOD_MS      (10U)
+#define ECU_CPU0_LIFT_HYD_PERIOD_MS      (2U)
 #define ECU_CPU0_IO_PERIOD_MS            (10U)
 #define ECU_CPU0_DIAG_PERIOD_MS          (100U)
 #define ECU_CPU1_SERVICE_PERIOD_MS       (20U)
@@ -308,6 +308,11 @@
 #define ECU_CANOPEN_DRIVE_VELOCITY_REFRESH_MS     (100U)
 #define ECU_CANOPEN_LIFT_INTERPOLATION_PERIOD_MS  (20U)
 #define ECU_CANOPEN_LIFT_INTERPOLATION_REFRESH_MS (20U)
+/* Allow the SYNC-triggered TPDO0 responses time to arrive before repeating the
+ * same interpolation point. A retry preserves the original TPDO timestamp
+ * baseline, so staggered node responses cannot move the acceptance window.
+ */
+#define ECU_CANOPEN_LIFT_POST_SYNC_RETRY_MS       (20U)
 #define ECU_CANOPEN_LIFT_FEEDBACK_TIMEOUT_MS      (200U)
 #define ECU_CANOPEN_LIFT_SETUP_TIMEOUT_MS         (5000U)
 #define ECU_CANOPEN_LIFT_SYNC_ENABLE_TIMEOUT_MS   (1000U)
@@ -315,9 +320,15 @@
 #define ECU_CANOPEN_LIFT_INTERPOLATION_MODE       (0)
 #define ECU_CANOPEN_LIFT_ENABLE_SETTLE_MS         (1500U)
 #define ECU_CANOPEN_LIFT_SETTLE_SAMPLE_MS         (100U)
-#define ECU_CANOPEN_LIFT_SETTLE_STABLE_MS         (500U)
+#define ECU_CANOPEN_LIFT_SETTLE_STABLE_MS         (300U)
 #define ECU_CANOPEN_LIFT_SETTLE_TIMEOUT_MS        (3000U)
-#define ECU_CANOPEN_LIFT_SETTLE_MAX_DRIFT_COUNTS  (3000)
+/* Brake release can move a loaded leg by more than encoder noise even when
+ * the axis is healthy.  The old 3000-count (0.011 mm) drift gate repeatedly
+ * timed out, disabled and re-enabled all four axes without ever submitting an
+ * interpolation point.  Permit bounded mechanical settling and require fresh
+ * near-zero velocity feedback before the preload state can begin. */
+#define ECU_CANOPEN_LIFT_SETTLE_MAX_DRIFT_COUNTS \
+    ((int32_t)(ECU_LIFT_MM_TO_COUNTS * 0.5f))
 #define ECU_CANOPEN_LIFT_TARGET_STABLE_SAMPLES    (5U)
 /* A single non-trigger PDO TX fault must not permanently freeze the vehicle.
  * The CAN2 realtime owner cancels the local group, discards stale queued
@@ -366,14 +377,12 @@
 #define ECU_CANOPEN_DRIVE_ACCEL_LARGE_UNITS_PER_SEC                 (2000000)
 #define ECU_CANOPEN_DRIVE_ACCEL_REVERSAL_UNITS_PER_SEC              (500000)
 #define ECU_CANOPEN_STEER_POSITION_DEADBAND_COUNTS (1000)
-/* Steering joystick following is transmitted by RPDO at a fixed, moderate
- * cadence.  The vehicle/control layer owns target generation; the CAN2 motion
- * task owns all realtime CAN2 steering PDO traffic.  The 50 ms value matches
- * the stable CAN-analyzer remote simulation and avoids excessive SYNC/TPDO
- * bursts while the raw remote target is still refreshed by the 5 ms vehicle
- * control path.
+/* Steering joystick following is transmitted at 50 Hz. The 20 ms period
+ * matches the analyzer-proven realtime steering cadence and removes the
+ * perceptible sample-and-hold lag of the former 50 ms update without creating
+ * a second CAN2 producer.
  */
-#define ECU_CANOPEN_STEER_PDO_PERIOD_MS  (50U)
+#define ECU_CANOPEN_STEER_PDO_PERIOD_MS  (20U)
 /* A single profile-position steering update is an ordered group:
  * four arm RPDOs, SYNC, four trigger RPDOs, SYNC.  The CAN2 task may call the
  * realtime PDO pump multiple times inside one 2 ms scheduler tick so a freshly
@@ -383,32 +392,35 @@
 #define ECU_CANOPEN_REALTIME_PDO_PUMP_PASSES (4U)
 #define ECU_CANOPEN_STEER_POSITION_TRIGGER_THRESHOLD_COUNTS (1000)
 #define ECU_CANOPEN_STEER_POSITION_NEUTRAL_DEADBAND_COUNTS  (1500)
-/* Ackermann steering follows one coherent four-axis trajectory. The largest
- * axis error selects one of four discrete bands. Values in this block are
- * position count/s and count/s^2, not the drive's 0.1-count/s velocity-object
- * units. 500000 count/s^2 is the established 50 motor-rps^2 ceiling.
+/* Ackermann steering follows one coherent four-axis command trajectory. The
+ * largest axis error selects one of four discrete bands. These are virtual
+ * target-following limits inside the ECU, not motor velocity/acceleration
+ * limits. They are intentionally faster than the physical drive profile so
+ * the latest joystick target reaches the drive without a second slow filter.
+ * The drive still enforces the 3000 rpm and 50 motor-rps^2 mechanical limits
+ * through 0x6081/0x6083/0x6084.
  */
 #define ECU_CANOPEN_STEER_TARGET_HOLD_COUNTS                       (750)
-#define ECU_CANOPEN_STEER_TARGET_ERROR_FINE_COUNTS                 (20000)
+#define ECU_CANOPEN_STEER_TARGET_ERROR_FINE_COUNTS                 (12000)
 #define ECU_CANOPEN_STEER_TARGET_ERROR_SMALL_COUNTS                (100000)
 #define ECU_CANOPEN_STEER_TARGET_ERROR_MEDIUM_COUNTS               (340000)
-#define ECU_CANOPEN_STEER_TARGET_RATE_FINE_COUNTS_PER_SEC          (120000)
-#define ECU_CANOPEN_STEER_TARGET_RATE_SMALL_COUNTS_PER_SEC         (300000)
-#define ECU_CANOPEN_STEER_TARGET_RATE_MEDIUM_COUNTS_PER_SEC        (450000)
-#define ECU_CANOPEN_STEER_TARGET_RATE_LARGE_COUNTS_PER_SEC         (500000)
-#define ECU_CANOPEN_STEER_TARGET_ACCEL_FINE_COUNTS_PER_SEC2        (300000)
-#define ECU_CANOPEN_STEER_TARGET_ACCEL_SMALL_COUNTS_PER_SEC2       (500000)
-#define ECU_CANOPEN_STEER_TARGET_ACCEL_MEDIUM_COUNTS_PER_SEC2      (500000)
-#define ECU_CANOPEN_STEER_TARGET_ACCEL_LARGE_COUNTS_PER_SEC2       (500000)
-#define ECU_CANOPEN_STEER_TARGET_DECEL_COUNTS_PER_SEC2             (350000)
+#define ECU_CANOPEN_STEER_TARGET_RATE_FINE_COUNTS_PER_SEC          (500000)
+#define ECU_CANOPEN_STEER_TARGET_RATE_SMALL_COUNTS_PER_SEC         (1000000)
+#define ECU_CANOPEN_STEER_TARGET_RATE_MEDIUM_COUNTS_PER_SEC        (1500000)
+#define ECU_CANOPEN_STEER_TARGET_RATE_LARGE_COUNTS_PER_SEC         (1500000)
+#define ECU_CANOPEN_STEER_TARGET_ACCEL_FINE_COUNTS_PER_SEC2        (2000000)
+#define ECU_CANOPEN_STEER_TARGET_ACCEL_SMALL_COUNTS_PER_SEC2       (3000000)
+#define ECU_CANOPEN_STEER_TARGET_ACCEL_MEDIUM_COUNTS_PER_SEC2      (3000000)
+#define ECU_CANOPEN_STEER_TARGET_ACCEL_LARGE_COUNTS_PER_SEC2       (3000000)
+#define ECU_CANOPEN_STEER_TARGET_DECEL_COUNTS_PER_SEC2             (2500000)
 /* A moving joystick target may reverse before the previous target has been
- * reached. Keep a separately named limit so reversal always crosses zero with
- * bounded acceleration instead of reusing a positive speed in the opposite
- * direction. The value remains within the verified drive profile deceleration.
+ * reached. Keep a separately named virtual deceleration so the ECU stops
+ * advancing the obsolete target quickly. The drive's lower physical profile
+ * deceleration remains authoritative for smooth mechanical reversal.
  */
-#define ECU_CANOPEN_STEER_TARGET_REVERSAL_DECEL_COUNTS_PER_SEC2    (350000)
+#define ECU_CANOPEN_STEER_TARGET_REVERSAL_DECEL_COUNTS_PER_SEC2    (3000000)
 /* Below this virtual target-velocity magnitude, settling to exact zero cannot
- * create a meaningful position step at the 50 ms PDO cadence. */
+ * create a meaningful position step at the 20 ms PDO cadence. */
 #define ECU_CANOPEN_STEER_TARGET_VELOCITY_SETTLE_COUNTS_PER_SEC    (1000)
 #define ECU_CANOPEN_STEER_SHAPER_MAX_ELAPSED_MS                    (60U)
 /* Runtime profile parameters are volatile drive settings, not PDO mapping or
@@ -419,7 +431,7 @@
  */
 #define ECU_STEER_PROFILE_VELOCITY_UNITS                           (5000000)
 #define ECU_STEER_PROFILE_ACCEL_COUNTS_PER_SEC2                    (500000)
-#define ECU_STEER_PROFILE_DECEL_COUNTS_PER_SEC2                    (350000)
+#define ECU_STEER_PROFILE_DECEL_COUNTS_PER_SEC2                    (500000)
 #define ECU_STEER_PROFILE_SETUP_TIMEOUT_MS                         (1500U)
 #define ECU_STEER_PROFILE_SETUP_RETRY_BACKOFF_MS                   (500U)
 /* Fixed-posture transitions (spin/crab) are planned as one four-axis
@@ -718,20 +730,21 @@ typedef enum {
     (ECU_CAN2_MOTION_ENCODER_COUNTS_PER_REV * ECU_STEER_GEAR_REDUCTION)
 #define ECU_STEER_MOTOR_MAX_RPM                      (3000.0f)
 /* Node5..8 have 10000 count/rev. Profile velocity objects use 0.1 count/s,
- * while the ECU target trajectory integrates position count/s.
+ * while the ECU target trajectory integrates position count/s. The command
+ * horizon may move faster than the physical axis so it can represent the
+ * latest operator request; only the drive profile limits actual motor motion.
  */
 #define ECU_STEER_MAX_POSITION_COUNTS_PER_SEC        (500000)
+#define ECU_STEER_COMMAND_TARGET_MAX_COUNTS_PER_SEC  (1500000)
 #define ECU_STEER_PROFILE_VELOCITY_UNITS_FROM_RPM    (5000000)
 #define ECU_STEER_POSITION_SPEED_UNITS \
     ECU_STEER_PROFILE_VELOCITY_UNITS_FROM_RPM
-#if ECU_CANOPEN_STEER_TARGET_RATE_LARGE_COUNTS_PER_SEC > ECU_STEER_MAX_POSITION_COUNTS_PER_SEC
-#error ECU_CANOPEN_STEER_TARGET_RATE_LARGE_COUNTS_PER_SEC <= ECU_STEER_MAX_POSITION_COUNTS_PER_SEC
+#if ECU_CANOPEN_STEER_TARGET_RATE_LARGE_COUNTS_PER_SEC > ECU_STEER_COMMAND_TARGET_MAX_COUNTS_PER_SEC
+#error ECU_CANOPEN_STEER_TARGET_RATE_LARGE_COUNTS_PER_SEC <= ECU_STEER_COMMAND_TARGET_MAX_COUNTS_PER_SEC
 #endif
-#if ECU_CANOPEN_STEER_TARGET_ACCEL_LARGE_COUNTS_PER_SEC2 > 500000
-#error ECU_CANOPEN_STEER_TARGET_ACCEL_LARGE_COUNTS_PER_SEC2 <= 500000
-#endif
-#if ECU_CANOPEN_STEER_TARGET_REVERSAL_DECEL_COUNTS_PER_SEC2 > ECU_STEER_PROFILE_DECEL_COUNTS_PER_SEC2
-#error ECU_CANOPEN_STEER_TARGET_REVERSAL_DECEL_COUNTS_PER_SEC2 <= ECU_STEER_PROFILE_DECEL_COUNTS_PER_SEC2
+#if ECU_STEER_PROFILE_ACCEL_COUNTS_PER_SEC2 > 500000 || \
+    ECU_STEER_PROFILE_DECEL_COUNTS_PER_SEC2 > 500000
+#error physical steering profile acceleration/deceleration must remain <= 50 motor-rps^2
 #endif
 #if ECU_CANOPEN_STEER_TARGET_HOLD_COUNTS >= ECU_CANOPEN_STEER_POSITION_TRIGGER_THRESHOLD_COUNTS
 #error ECU_CANOPEN_STEER_TARGET_HOLD_COUNTS < ECU_CANOPEN_STEER_POSITION_TRIGGER_THRESHOLD_COUNTS
@@ -763,22 +776,20 @@ typedef enum {
  * - one common absolute-position stream at 20 mm/s and 8 mm/s^2;
  * - 53,000,000 vendor profile-velocity units;
  * - 250,000 vendor profile-acceleration/deceleration units;
- * - 2.5 mm normal common-target look-ahead;
- * - 10 mm running following-error window, with final leveling still 3 mm.
+ * - the vendor 10 mm following-error window as drive-side fault protection;
+ * - final ECU leveling acceptance still requires 3 mm.
  *
  * Following error is target lead over the slowest measured axis, not the
- * measured height spread between legs.  The online governor and bounded
- * interpolation re-prime recover transient scheduling starvation without
- * disabling loaded axes.  ECU uses exactly three stationary preload points.
+ * measured height spread between legs.  The 10 mm value below is written to
+ * the drive's vendor protection object during setup.  ECU runtime does not
+ * use a following-error threshold to throttle, stop or reject a fresh point;
+ * TPDO0 feedback is retained for diagnostics and transport recovery only.
+ * ECU uses exactly three stationary preload points.
  */
 #define ECU_LIFT_PROFILE_VELOCITY_UNITS             (53000000)
 #define ECU_LIFT_PROFILE_ACCEL_UNITS                (250000)
 #define ECU_LIFT_FOLLOWING_ERROR_WINDOW_COUNTS \
     ((int32_t)(ECU_LIFT_MM_TO_COUNTS * 10.0f))
-#define ECU_LIFT_INTERPOLATION_TARGET_LEAD_COUNTS \
-    ((int32_t)(ECU_LIFT_MM_TO_COUNTS * 2.5f))
-#define ECU_LIFT_FEEDBACK_GOVERNOR_MIN_SPEED_COUNTS_PER_SEC \
-    ((int32_t)(ECU_LIFT_MM_TO_COUNTS * 2.0f))
 #define ECU_LIFT_TARGET_REACHED_TOLERANCE_COUNTS \
     ((int32_t)(ECU_LIFT_MM_TO_COUNTS * 3.0f))
 /* Analyzer-proven lift contract:
@@ -786,11 +797,20 @@ typedef enum {
  * - three preloaded stationary points;
  * - smooth post-trigger alignment to one direction-leading common position;
  * - one coherent absolute-position target stream per four-axis cycle;
- * - feedback-governed 2.5 mm normal target lead;
+ * - feedback-governed target generation with acceleration limiting;
  * - final acceptance only after all axes are within 3 mm.
  */
 #define ECU_LIFT_FINAL_SPREAD_TOLERANCE_COUNTS \
     ((int32_t)(ECU_LIFT_MM_TO_COUNTS * 3.0f))
+/* Directional pre-alignment ends at one fixed, direction-leading position.
+ * Do not launch the common 20 mm/s stream until all four measured axes have
+ * actually settled at that point; otherwise a fast axis can overshoot and
+ * reverse while the slower axes are still catching up. */
+#define ECU_LIFT_PREALIGN_POSITION_TOLERANCE_COUNTS \
+    ((int32_t)(ECU_LIFT_MM_TO_COUNTS * 0.1f))
+#define ECU_LIFT_PREALIGN_SPREAD_TOLERANCE_COUNTS \
+    ((int32_t)(ECU_LIFT_MM_TO_COUNTS * 0.1f))
+#define ECU_LIFT_PREALIGN_STABLE_SAMPLES            (3U)
 /* Running spread is an observability/recovery threshold, not a stop limit.
  * The four-axis stream keeps applying bounded feedback correction when this
  * value is exceeded. Only the separate final 3 mm contract above permits the
@@ -808,7 +828,9 @@ typedef enum {
 #define ECU_LIFT_STARVATION_MAX_SPEED_VELOCITY_UNITS \
     ((int32_t)((ECU_LIFT_STARVATION_MAX_SPEED_RPM * \
                 ECU_LIFT_VELOCITY_UNITS_PER_RPM) + 0.5f))
-#define ECU_LIFT_STARVATION_CONFIRM_SAMPLES          (3U)
+#define ECU_LIFT_STARVATION_CONFIRM_MS               (500U)
+#define ECU_LIFT_STARVATION_ENDPOINT_GUARD_COUNTS \
+    ((int32_t)(ECU_LIFT_MM_TO_COUNTS * 3.0f))
 #define ECU_LIFT_STARVATION_RECOVERY_LIMIT           (3U)
 #define ECU_LIFT_STALL_PROGRESS_COUNTS \
     ((int32_t)(ECU_LIFT_MM_TO_COUNTS * 0.05f))
@@ -843,39 +865,68 @@ typedef enum {
 #define ECU_HYDRAULIC_PUMP_DIRECTION_SIGN (-1)
 #define ECU_HYDRAULIC_PUMP_ALLOW_POSITIVE_VELOCITY (0)
 #define ECU_SERVO_COMMAND_CURRENT_RAMP_MA_PER_SEC    (1000)
-/* Track-width assist is intentionally conservative for hydraulic tests.
- * The four drive motors use RPDO3 current mode only after the track valve is
- * physically opened by the CAN3 hydraulic adapter.  Unit: 10 mA.
- *
- * The values below are the first-motion thresholds measured with the chassis
- * lifted on 2026-07-14.  They are deliberately per-axis: Node4 accelerated at
- * 5 A while Nodes1/2/3 needed approximately 20/15/15 A.  A common 20 A value
- * would over-drive an unloaded Node4. */
+/* Track-width assist uses RPDO3 current mode only after the track valve is
+ * physically open. Unit: 10 mA. Node2 and Node3 are raised to the same 20 A
+ * commissioning level as Node1 because the former 15 A command did not provide
+ * enough mechanical assistance. Node4 remains at 5 A because it moved readily
+ * at the lower measured current.
+ */
 #define ECU_TRACK_ASSIST_LEG1_CURRENT_10MA           (2000)
-#define ECU_TRACK_ASSIST_LEG2_CURRENT_10MA           (1500)
-#define ECU_TRACK_ASSIST_LEG3_CURRENT_10MA           (1500)
+#define ECU_TRACK_ASSIST_LEG2_CURRENT_10MA           (2000)
+#define ECU_TRACK_ASSIST_LEG3_CURRENT_10MA           (2000)
 #define ECU_TRACK_ASSIST_LEG4_CURRENT_10MA           (500)
-/* Software current slew is applied only while increasing torque.  Reducing or
- * removing assist remains immediate.  Unit: 10 mA/s. */
+/* Increasing assist is slew-limited. Reducing magnitude, clearing assist or
+ * crossing zero remains immediate. Unit: 10 mA/s. */
 #define ECU_TRACK_ASSIST_CURRENT_SLEW_10MA_PER_SEC   (5000)
-/* Current mode does not regulate wheel speed.  Use fresh TPDO0 feedback to
- * taper torque and latch it off if an unloaded wheel runs away. */
-#define ECU_TRACK_ASSIST_SLOWDOWN_RPM                 (150.0f)
-#define ECU_TRACK_ASSIST_OVERSPEED_RPM                (300.0f)
-#define ECU_TRACK_ASSIST_OVERSPEED_RESUME_RPM         (200.0f)
-#define ECU_TRACK_ASSIST_SLOWDOWN_VELOCITY_UNITS \
-    ((int32_t)((ECU_TRACK_ASSIST_SLOWDOWN_RPM * \
+/* Current mode controls torque rather than speed. Fresh TPDO0 feedback applies
+ * four hysteretic derating bands instead of cutting a moving wheel directly
+ * from full current to zero. The final band retains 1/8 current so a loaded
+ * wheel can keep assisting while its speed settles. Feedback loss, a closed
+ * valve or a safety inhibit still commands zero immediately.
+ */
+#define ECU_TRACK_ASSIST_DERATE_LEVEL1_RPM            (150.0f)
+#define ECU_TRACK_ASSIST_DERATE_LEVEL2_RPM            (225.0f)
+#define ECU_TRACK_ASSIST_DERATE_LEVEL3_RPM            (300.0f)
+#define ECU_TRACK_ASSIST_DERATE_LEVEL4_RPM            (450.0f)
+#define ECU_TRACK_ASSIST_DERATE_LEVEL1_RESUME_RPM     (120.0f)
+#define ECU_TRACK_ASSIST_DERATE_LEVEL2_RESUME_RPM     (180.0f)
+#define ECU_TRACK_ASSIST_DERATE_LEVEL3_RESUME_RPM     (240.0f)
+#define ECU_TRACK_ASSIST_DERATE_LEVEL4_RESUME_RPM     (360.0f)
+#define ECU_TRACK_ASSIST_DERATE_LEVEL1_NUMERATOR      (3)
+#define ECU_TRACK_ASSIST_DERATE_LEVEL1_DENOMINATOR    (4)
+#define ECU_TRACK_ASSIST_DERATE_LEVEL2_NUMERATOR      (1)
+#define ECU_TRACK_ASSIST_DERATE_LEVEL2_DENOMINATOR    (2)
+#define ECU_TRACK_ASSIST_DERATE_LEVEL3_NUMERATOR      (1)
+#define ECU_TRACK_ASSIST_DERATE_LEVEL3_DENOMINATOR    (4)
+#define ECU_TRACK_ASSIST_DERATE_LEVEL4_NUMERATOR      (1)
+#define ECU_TRACK_ASSIST_DERATE_LEVEL4_DENOMINATOR    (8)
+#define ECU_TRACK_ASSIST_DERATE_LEVEL1_VELOCITY_UNITS \
+    ((int32_t)((ECU_TRACK_ASSIST_DERATE_LEVEL1_RPM * \
                 ECU_CAN2_MOTION_VELOCITY_UNITS_PER_RPM) + 0.5f))
-#define ECU_TRACK_ASSIST_OVERSPEED_VELOCITY_UNITS \
-    ((int32_t)((ECU_TRACK_ASSIST_OVERSPEED_RPM * \
+#define ECU_TRACK_ASSIST_DERATE_LEVEL2_VELOCITY_UNITS \
+    ((int32_t)((ECU_TRACK_ASSIST_DERATE_LEVEL2_RPM * \
                 ECU_CAN2_MOTION_VELOCITY_UNITS_PER_RPM) + 0.5f))
-#define ECU_TRACK_ASSIST_OVERSPEED_RESUME_VELOCITY_UNITS \
-    ((int32_t)((ECU_TRACK_ASSIST_OVERSPEED_RESUME_RPM * \
+#define ECU_TRACK_ASSIST_DERATE_LEVEL3_VELOCITY_UNITS \
+    ((int32_t)((ECU_TRACK_ASSIST_DERATE_LEVEL3_RPM * \
                 ECU_CAN2_MOTION_VELOCITY_UNITS_PER_RPM) + 0.5f))
-/* Track extension current signs for the crab-equivalent wheel posture below.
- * Legs 3/4 are inverted from the former track-only posture because their
- * steering target is now shifted by 180 degrees on the same rolling line.
- * Retraction negates these signs in the command arbiter.
+#define ECU_TRACK_ASSIST_DERATE_LEVEL4_VELOCITY_UNITS \
+    ((int32_t)((ECU_TRACK_ASSIST_DERATE_LEVEL4_RPM * \
+                ECU_CAN2_MOTION_VELOCITY_UNITS_PER_RPM) + 0.5f))
+#define ECU_TRACK_ASSIST_DERATE_LEVEL1_RESUME_VELOCITY_UNITS \
+    ((int32_t)((ECU_TRACK_ASSIST_DERATE_LEVEL1_RESUME_RPM * \
+                ECU_CAN2_MOTION_VELOCITY_UNITS_PER_RPM) + 0.5f))
+#define ECU_TRACK_ASSIST_DERATE_LEVEL2_RESUME_VELOCITY_UNITS \
+    ((int32_t)((ECU_TRACK_ASSIST_DERATE_LEVEL2_RESUME_RPM * \
+                ECU_CAN2_MOTION_VELOCITY_UNITS_PER_RPM) + 0.5f))
+#define ECU_TRACK_ASSIST_DERATE_LEVEL3_RESUME_VELOCITY_UNITS \
+    ((int32_t)((ECU_TRACK_ASSIST_DERATE_LEVEL3_RESUME_RPM * \
+                ECU_CAN2_MOTION_VELOCITY_UNITS_PER_RPM) + 0.5f))
+#define ECU_TRACK_ASSIST_DERATE_LEVEL4_RESUME_VELOCITY_UNITS \
+    ((int32_t)((ECU_TRACK_ASSIST_DERATE_LEVEL4_RESUME_RPM * \
+                ECU_CAN2_MOTION_VELOCITY_UNITS_PER_RPM) + 0.5f))
+/* Extension current signs are RPDO3 current signs and therefore are not
+ * multiplied by the installed drive velocity-direction signs. Retraction
+ * negates all four signs in the command arbiter.
  */
 #define ECU_TRACK_ASSIST_LEG1_OUTWARD_CURRENT_SIGN   (-1.0f)
 #define ECU_TRACK_ASSIST_LEG2_OUTWARD_CURRENT_SIGN   (1.0f)
@@ -1037,8 +1088,12 @@ typedef enum {
 /* Operator command magnitude and diagnostic unit.  The lift device consumes
  * only the sign and generates the configured 20 mm/s trajectory below. */
 #define ECU_REMOTE_MAX_HEIGHT_RATE_MM_S   (20.0f)
-#define ECU_REMOTE_CLEARANCE_UP_PER_MILLE_MIN     (778)
-#define ECU_REMOTE_CLEARANCE_DOWN_PER_MILLE_MAX   (-778)
+/* CH2 is inverted by the installed transmitter: physical stick-up is about
+ * 1050 ppm and normalizes negative, while stick-down is about 1950 ppm and
+ * normalizes positive.  Keep action names here so the sign cannot be
+ * confused with the physical stick direction. */
+#define ECU_REMOTE_CLEARANCE_EXTEND_PER_MILLE_MAX (-778)
+#define ECU_REMOTE_CLEARANCE_RETRACT_PER_MILLE_MIN (778)
 #define ECU_REMOTE_MAX_TRACK_RATE_MM_S    (20.0f)
 #define ECU_REMOTE_TRACK_EXTEND_PER_MILLE_MIN     (778)
 #define ECU_REMOTE_TRACK_RETRACT_PER_MILLE_MAX    (-778)

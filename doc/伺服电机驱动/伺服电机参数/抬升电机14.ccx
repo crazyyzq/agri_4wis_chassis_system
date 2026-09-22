@@ -1,0 +1,329 @@
+14
+2
+95,0,Host Config State,2:0:0:1792:0:-1:150:-1:-1:-1:-1:-1:-1:-1:-1:-1:-1:-1:-1:-1
+95,1,Host Config State,2:0:0:1792:0:-1:150:-1:-1:-1:-1:-1:-1:-1:-1:-1:-1:-1:-1:-1
+87,0,q¨hÍ{,2
+40,0,Motor Type,48
+40,1,Motor Type,48
+89,0,Amp Max Voltage,1850
+84,0,Amp ISense,8250
+83,0,Amp Continuous Current,1150
+82,0,Amp Peak Current,3400
+88,0,Amp Peak Current Time,10000
+0,0,Current Cp,300
+0,1,Current Cp,300
+1,0,Current Ci,25
+1,1,Current Ci,25
+2,0,Programmed Current Command,0
+2,1,Programmed Current Command,0
+19,0,Analog Input Scale,4000
+19,1,Analog Input Scale,4000
+1a,0,Analog Input Offset,0
+1a,1,Analog Input Offset,0
+21,0,User Peak Current Limit,2500
+21,1,User Peak Current Limit,2500
+22,0,User Continuous Current Limit,1150
+22,1,User Continuous Current Limit,1150
+23,0,User Peak Current Time Limit,10000
+23,1,User Peak Current Time Limit,10000
+24,0,Desired State,30
+24,1,Desired State,30
+26,0,Analog Input Deadband,100
+26,1,Analog Input Deadband,100
+27,0,Velocity Vp,30
+27,1,Velocity Vp,30
+28,0,Velocity Vi,3
+28,1,Velocity Vi,3
+2f,0,Programmed Velocity Command,218453
+2f,1,Programmed Velocity Command,0
+31,0,Velocity Gains Scalor,0
+31,1,Velocity Gains Scalor,0
+36,0,Velocity Loop Acceleration Limit,6554
+36,1,Velocity Loop Acceleration Limit,6554
+37,0,Velocity Loop Deceleration Limit,6554
+37,1,Velocity Loop Deceleration Limit,6554
+39,0,Velocity Fast Stop Ramp,13107
+39,1,Velocity Fast Stop Ramp,13107
+3a,0,Velocity Loop Velocity Limit,65536000
+3a,1,Velocity Loop Velocity Limit,65536000
+3f,0,Velocity Tracking Time,100
+3f,1,Velocity Tracking Time,100
+3e,0,Velocity Tracking Window,393216
+3e,1,Velocity Tracking Window,393216
+41,0,Motor Manufacturer,
+41,1,Motor Manufacturer,
+42,0,Motor Model Number,
+42,1,Motor Model Number,
+43,0,Motor Units,0
+43,1,Motor Units,0
+44,0,Motor Inertia,1800000
+44,1,Motor Inertia,1800000
+46,0,Motor Brake,0
+46,1,Motor Brake,0
+48,0,Motor Torque Constant,36000
+48,1,Motor Torque Constant,36000
+49,0,Motor Resistance,93
+49,1,Motor Resistance,93
+4a,0,Motor Inductance,454
+4a,1,Motor Inductance,454
+4b,0,Motor Peak Torque,480000
+4b,1,Motor Peak Torque,480000
+4c,0,Motor Continuous Torque,240000
+4c,1,Motor Continuous Torque,240000
+4d,0,Motor Velocity Limit,85196800
+4d,1,Motor Velocity Limit,85196800
+4e,0,Motor Wiring,0
+4e,1,Motor Wiring,0
+53,0,Brake/Stop Delay Time,200
+53,1,Brake/Stop Delay Time,200
+54,0,Motor Brake Delay Time,200
+54,1,Motor Brake Delay Time,10000
+55,0,Brake/Stop Activation Velocity,131072
+55,1,Brake/Stop Activation Velocity,131072
+56,0,Motor Back Emf Constant,2200
+56,1,Motor Back Emf Constant,2200
+6a,0,Commanded Current Ramp,0
+6a,1,Commanded Current Ramp,0
+70,0,Output 1 Config,100:4000:0
+78,0,Input 1 Config,11
+79,0,Input 2 Config,0
+7a,0,Input 3 Config,0
+7b,0,Input 4 Config,0
+7c,0,Input 5 Config,0
+7d,0,Input 6 Config,4107
+80,0,Amp Model Number,BC2_SMART_180_10_EA_C
+86,0,Servo Period,4
+8a,0,Voltage Sense,2573
+92,0,Amp Name,ROTORY
+92,1,Amp Name,ROTORY
+98,0,Function Generator Config,8193
+98,1,Function Generator Config,1
+99,0,Function Generator Frequency,10
+99,1,Function Generator Frequency,1
+9a,0,Function Generator Amplitude,0
+9a,1,Function Generator Amplitude,0
+9b,0,Function Generator Duty Cycle,1000
+9b,1,Function Generator Duty Cycle,1000
+a5,0,Input Configuration Register,15
+a5,1,Input Configuration Register,15
+a7,0,Fault Mask,1983
+a7,1,Fault Mask,1983
+a8,0,Digital Command Config,0
+a8,1,Digital Command Config,0
+a9,0,Digital Command Scaling,327681
+a9,1,Digital Command Scaling,327681
+ad,0,Hardware Type,651
+ae,0,Current Loop Offset,0
+ae,1,Current Loop Offset,0
+30,0,Position Pp,1000
+30,1,Position Pp,1000
+33,0,Position Vff,16384
+33,1,Position Vff,16384
+34,0,Position Aff,0
+34,1,Position Aff,0
+45,0,Motor Pole Pairs,5
+45,1,Motor Pole Pairs,5
+4f,0,Motor Hall Offset,-170
+4f,1,Motor Hall Offset,-170
+50,0,Motor Hall Type,0
+50,1,Motor Hall Type,0
+52,0,Motor Hall Wiring,112
+52,1,Motor Hall Wiring,112
+5f,0,¦¯“úÇäh,8448:200:0:775:1550:775:-12774:32763:5813
+5f,1,¦¯“úÇäh,8448:200:0:775:1550:775:-12774:32763:5813
+60,0,Motor Encoder Type,14
+60,1,Motor Encoder Type,14
+12a,0,Motor Encoder Options,4113
+12a,1,Motor Encoder Options,4113
+12b,0,Position Encoder Options,0
+12b,1,Position Encoder Options,0
+61,0,Motor Encoder Units,0
+61,1,Motor Encoder Units,0
+62,0,Motor Encoder Counts,131072
+62,1,Motor Encoder Counts,131072
+63,0,Motor Encoder Resolution,10
+63,1,Motor Encoder Resolution,10
+64,0,Motor Electrical Distance,3000000
+64,1,Motor Electrical Distance,3000000
+65,0,Motor Encoder Direction,0
+65,1,Motor Encoder Direction,0
+6c,0,Position Capture Control Register,0
+6c,1,Position Capture Control Register,13
+71,0,Output 2 Config,100:4000:0
+8e,0,Amp Ref Scale,10800
+8e,1,Amp Ref Scale,10800
+af,0,Amp Options Register,2
+af,1,Amp Options Register,2
+b1,0,Increment Rate,0
+b1,1,Increment Rate,0
+b2,0,Commutation Mode,6
+b2,1,Commutation Mode,6
+ba,0,Position Following Error Limit,131072
+ba,1,Position Following Error Limit,131072
+bb,0,Position Following Warning Limit,65536
+bb,1,Position Following Warning Limit,65536
+bc,0,Position Tracking Window,32768
+bc,1,Position Tracking Window,32768
+bd,0,Position Tracking Window Time,10
+bd,1,Position Tracking Window Time,10
+c8,0,Trajectory Profile Mode,256
+c8,1,Trajectory Profile Mode,256
+ca,0,Trajectory Position Command,0
+ca,1,Trajectory Position Command,0
+cb,0,Trajectory Max Velocity,17476267
+cb,1,Trajectory Max Velocity,17476267
+cc,0,Trajectory Max Accel,3499622
+cc,1,Trajectory Max Accel,3499622
+cd,0,Trajectory Max Decel,3499622
+cd,1,Trajectory Max Decel,3499622
+cf,0,Trajectory Abort Decel,3499622
+cf,1,Trajectory Abort Decel,3499622
+f0,0,Input 1 Debounce Time,5
+f1,0,Input 2 Debounce Time,0
+f2,0,Input 3 Debounce Time,0
+f3,0,Input 4 Debounce Time,0
+f4,0,Input 5 Debounce Time,0
+f5,0,Input 6 Debounce Time,5
+121,0,Network Options,0
+114,0,Velocity Vi Drain,0
+114,1,Velocity Vi Drain,0
+74,0,Output 5 Config,1100:4000:0
+75,0,Output 6 Config,1100:4000:0
+76,0,Output 7 Config,0:0:0
+13b,0,Motor Over Temp Limit,0
+13b,1,Motor Over Temp Limit,0
+19d,0,Motor Wire Check Current,0
+19d,1,Motor Wire Check Current,0
+15b,0,Brake Enable Delay Time,0
+15b,1,Brake Enable Delay Time,0
+10c,0,Network Heart Beat Time,0
+10c,1,Network Heart Beat Time,0
+10d,0,CANopen Node Guarding Time,0
+10d,1,CANopen Node Guarding Time,0
+10e,0,CANopen Node Guarding Life Time Factor,0
+10e,1,CANopen Node Guarding Life Time Factor,0
+109,0,Camming Master Velocity,0
+109,1,Camming Master Velocity,0
+105,0,Camming Configuration,4352
+105,1,Camming Configuration,4352
+106,0,Camming Forward Delay,0
+106,1,Camming Forward Delay,0
+107,0,Camming Reverse Delay,0
+107,1,Camming Reverse Delay,0
+104,0,Phase Init Config,0
+104,1,Phase Init Config,0
+be,0,Software Limit Deceleration,0
+be,1,Software Limit Deceleration,0
+e4,0,Phase Init Current,0
+e4,1,Phase Init Current,0
+e5,0,Phase Init Time,400
+e5,1,Phase Init Time,400
+58,0,Gear Ratio,65537
+58,1,Gear Ratio,65537
+b6,0,PWM Deadband,1000
+b6,1,PWM Deadband,1000
+ea,0,Detent Correction Gain,0
+ea,1,Detent Correction Gain,0
+57,0,Micro Steps Per Rev.,0
+57,1,Micro Steps Per Rev.,0
+59,0,Hall Velocity Shift,8
+59,1,Hall Velocity Shift,8
+5a,0,Multi Mode Port Configuration,0
+5a,1,Multi Mode Port Configuration,0
+5b,0,Position Encoder Resolution,4000
+5b,1,Position Encoder Resolution,4000
+5c,0,Position Encoder Direction,0
+5c,1,Position Encoder Direction,0
+5d,0,Position Encoder Type,0
+5d,1,Position Encoder Type,0
+67,0,Analog Encoder Shift,6
+67,1,Analog Encoder Shift,6
+6b,0,Velocity Loop Command Filter,-7936:200:0:775:1550:775:-7936:32763:5813
+6b,1,Velocity Loop Command Filter,-7936:200:0:775:1550:775:-7936:32763:5813
+6f,0,PWM Mode,0
+6f,1,PWM Mode,0
+72,0,Output 3 Config,100:4000:0
+b3,0,Analog Encoder Scale,6667
+b3,1,Analog Encoder Scale,6667
+b8,0,Positive Software Limit,0
+b8,1,Positive Software Limit,0
+b9,0,Negative Software Limit,0
+b9,1,Negative Software Limit,0
+bf,0,Home Current Delay Time,250
+bf,1,Home Current Delay Time,250
+c1,0,Node ID configuration,2048
+c1,1,Node ID configuration,2048
+c2,0,Home Configuration,15
+c2,1,Home Configuration,15
+c3,0,Home Velocity Fast,1747627
+c3,1,Home Velocity Fast,1747627
+c4,0,Home Velocity Slow,349525
+c4,1,Home Velocity Slow,349525
+c5,0,Home Accel/Decel,353894
+c5,1,Home Accel/Decel,353894
+c6,0,Home Offset,-9995168
+c6,1,Home Offset,-7717520
+c7,0,Home Current,1000
+c7,1,Home Current,1000
+ce,0,Trajectory Max Jerk,13998490
+ce,1,Trajectory Max Jerk,13998490
+d8,0,Regen Resistance,100
+d8,1,Regen Resistance,100
+d9,0,Regen Continuous Power,70
+d9,1,Regen Continuous Power,70
+da,0,Regen Peak Power,150
+da,1,Regen Peak Power,150
+db,0,Regen Peak Power Time,6000
+db,1,Regen Peak Power Time,6000
+e1,0,Regen Resistor Model Number,
+e1,1,Regen Resistor Model Number,
+e3,0,Position Loop Gains Multiplier,100
+e3,1,Position Loop Gains Multiplier,100
+e8,0,uStep Holding Current,0
+e8,1,uStep Holding Current,0
+e9,0,uStep Run To Hold Time,0
+e9,1,uStep Run To Hold Time,0
+73,0,Output 4 Config,1100:4000:0
+7e,0,Input 7 Config,4096
+7f,0,Input 8 Config,4096
+d0,0,Input 9 Config,4096
+d1,0,Input 10 Config,4096
+d2,0,Input 11 Config,0
+d3,0,Input 12 Config,0
+f6,0,Input 7 Debounce Time,0
+f7,0,Input 8 Debounce Time,0
+f8,0,Input 9 Debounce Time,0
+f9,0,Input 10 Debounce Time,0
+fa,0,Input 11 Debounce Time,0
+fb,0,Input 12 Debounce Time,0
+103,0,Network address Input Map,-2147483648
+103,1,Network address Input Map,0
+116,0,CANopen quick stop code,0
+116,1,CANopen quick stop code,0
+117,0,CANopen shutdown option code,2
+117,1,CANopen shutdown option code,2
+118,0,CANopen disable option code,0
+118,1,CANopen disable option code,0
+119,0,CANopen halt option code,1
+119,1,CANopen halt option code,1
+11a,0,Amp Scaling Config,-65536
+11a,1,Amp Scaling Config,-65536
+550,0,Customer Para0,0
+550,1,Customer Para0,0
+551,0,Customer Para1,0
+551,1,Customer Para1,0
+552,0,Customer Para2,0
+552,1,Customer Para2,0
+553,0,Customer Para3,0
+553,1,Customer Para3,0
+554,0,Customer Para4,0
+554,1,Customer Para4,0
+555,0,Customer Para5,0
+555,1,Customer Para5,0
+556,0,Customer Para6,0
+556,1,Customer Para6,0
+557,0,Customer Para7,0
+557,1,Customer Para7,0
+558,0,Customer Para8,0
+558,1,Customer Para8,0
+94c,0,basic host cfg,34
