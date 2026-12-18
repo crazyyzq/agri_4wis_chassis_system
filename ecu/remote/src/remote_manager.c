@@ -122,6 +122,9 @@ void remote_manager_update(remote_manager_t *manager,
 
     remote_mode_fsm_update(&manager->mode, input, &derived, config->domain_event_guard_ms);
     remote_power_fsm_update(&manager->power, input, &derived, config);
+    /* Auto takeover must not bypass re-arming after a real loss or stop. */
+    derived.external_auto_request_valid =
+        derived.external_auto_request_valid && derived.arm_ready;
     remote_authority_fsm_update(&manager->authority, input, &derived);
     remote_lights_fsm_update(&manager->lights, input, derived.estop_latched || derived.a_class_fault);
     bool steer_zero_calibration_gate_open =
@@ -140,6 +143,17 @@ void remote_manager_update(remote_manager_t *manager,
     bool steer_zero_calibration_raw_event =
         manager->b1_zero_calibration_last_raw_request;
     manager->request.link_state = manager->link.state;
+    manager->request.traction_quality = input->traction_quality;
+    manager->request.fresh_neutral =
+        input->sbus_valid && !input->sbus_sample_repeated &&
+        input->traction_quality == REMOTE_TRACTION_NORMAL &&
+        input->gear == REMOTE_POS_CENTER && input->steering == REMOTE_POS_CENTER &&
+        input->throttle == REMOTE_POS_LOW && input->throttle_per_mille == 0;
+    manager->request.fresh_adjust_neutral =
+        input->sbus_valid && !input->sbus_sample_repeated &&
+        input->traction_quality == REMOTE_TRACTION_NORMAL &&
+        input->adjust_controls_centered && input->gear == REMOTE_POS_CENTER &&
+        manager->adjust.state == ADJUST_STATE_READY;
     manager->request.arm_state = manager->arm.state;
     manager->request.estop_state = manager->estop.state;
     manager->request.estop_source = manager->estop.estop_source;

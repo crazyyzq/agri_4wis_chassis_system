@@ -36,6 +36,8 @@ typedef struct {
      * becomes a vehicle speed request; it is not a safety authorization flag.
      */
     bool throttle_active;
+    bool have_control_sample;
+    uint32_t last_control_ms;
 } remote_sbus_mapper_t;
 
 void remote_sbus_mapper_init(remote_sbus_mapper_t *mapper, uint32_t now_ms);

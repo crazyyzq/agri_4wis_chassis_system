@@ -161,7 +161,8 @@ static void power_device_process_bms_frame(power_device_state_t *state,
         break;
     }
 
-    if (matched) {
+    /* Cell/temperature broadcasts cannot refresh the contactor status. */
+    if (matched && frame->id == POWER_CAN_BMS_STATUS_ID && snapshot->bms.valid) {
         snapshot->bms_last_rx_ms = now_ms;
     }
 }

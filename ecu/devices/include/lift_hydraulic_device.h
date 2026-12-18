@@ -107,6 +107,7 @@ typedef struct {
     uint32_t lift_level_alignment_sample_index;
     uint32_t lift_starvation_candidate_since_ms;
     uint32_t lift_emcy_fault_count_seen[ECU_WHEEL_COUNT];
+    uint32_t lift_bootup_count_seen[ECU_WHEEL_COUNT];
     uint32_t last_pump_velocity_ms;
     uint32_t lift_progress_timestamp_ms[ECU_WHEEL_COUNT];
     int32_t lift_actual_position_counts[ECU_WHEEL_COUNT];
@@ -155,6 +156,9 @@ typedef struct {
     bool lift_targets_initialized;
     bool lift_progress_initialized;
     bool lift_group_in_flight;
+    /* A stop request outlives a busy FIFO and the command that caused it. */
+    bool lift_disable_pending;
+    bool lift_feedback_expired;
     bool lift_transport_recovery_required;
     bool lift_at_target_disabled;
     bool lift_setup_sdo_queued;

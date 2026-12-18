@@ -16,6 +16,7 @@
 #include "OD.h"
 
 uint16_t CO_CANrxMsg_readIdent(CO_CANrxMsg_t *rxMsg);
+extern const struct can_driver_api hpm_can_driver_api;
 
 #define CANOPEN_MASTER_CAN2_INDEX (0U)
 #define CANOPEN_MASTER_CAN3_INDEX (1U)
@@ -27,6 +28,7 @@ uint16_t CO_CANrxMsg_readIdent(CO_CANrxMsg_t *rxMsg);
 #define CANOPEN_MASTER_SYNC_COB_ID (0x080U)
 #define CANOPEN_MASTER_EMCY_BASE (0x080U)
 #define CANOPEN_MASTER_EMCY_RANGE_MASK (0x780U)
+#define CANOPEN_MASTER_SDO_RESPONSE_MASK (0x780U)
 #define CANOPEN_MASTER_HEARTBEAT_BASE (0x700U)
 #define CANOPEN_MASTER_HEARTBEAT_RANGE_MASK (0x7F0U)
 #define ECU_CANOPEN_TPDO0_RANGE_MASK (0x7F0U)
@@ -73,6 +75,7 @@ static void complete_in_flight_sync(canopen_master_service_t *service,
 CO_t *co;
 
 static CO_t *s_canopen[CANOPEN_MASTER_BUS_COUNT];
+static struct can_driver_api s_bus_driver[CANOPEN_MASTER_BUS_COUNT];
 static SemaphoreHandle_t s_canopen_lock;
 static struct canopen_context s_canopen_context[CANOPEN_MASTER_BUS_COUNT];
 static CO_CANrx_t s_canopen_rx_observer_storage[CANOPEN_MASTER_BUS_COUNT]
@@ -147,6 +150,86 @@ static uint32_t canopen_read_le_u32_exact(const uint8_t *data)
 static int16_t canopen_read_le_i16(const uint8_t *data)
 {
     return (int16_t)canopen_read_le_u16(data);
+}
+
+/* SDK 1.11 assigns a new hardware filter number from the table length.
+ * Removing an interior entry moves the last filter (our EMCY observer) into
+ * that hole without changing its number. The next add reuses that number;
+ * a second SDO setup then removes EMCY. Both operations also reset live CAN.
+ *
+ * Reserve one physical 0x580..0x5ff slot for the lifetime of each controller.
+ * CANopenNode still rebinds the exact 11-bit software filter on every setup.
+ * Identify the client by its RX object, not COB-ID: the disabled OD client
+ * initially requests ID zero, just like the unrelated NMT consumer.
+ */
+static const CO_CANrx_t *sdo_client_rx_slot(const struct device *dev)
+{
+    for (uint8_t bus = 0U; bus < CANOPEN_MASTER_BUS_COUNT; ++bus) {
+        if (dev != &hpm_canopen_dev[bus] || s_canopen[bus] == NULL) {
+            continue;
+        }
+        const CO_SDOclient_t *client = s_canopen[bus]->SDOclient;
+        const CO_CANmodule_t *module = s_canopen[bus]->CANmodule;
+        if (client != NULL && module != NULL && client->CANdevRx == module &&
+            module->rxArray != NULL && client->CANdevRxIdx < module->rxSize) {
+            const CO_CANrx_t *slot = &module->rxArray[client->CANdevRxIdx];
+            return slot->object == client ? slot : NULL;
+        }
+    }
+    return NULL;
+}
+
+/* SDK 1.11 may return 0 instead of a negative error if can_init fails.
+ * Verify the newly installed callback rather than treating slot 0 as ACK. */
+static int install_bus_rx_filter(const struct device *dev, can_rx_callback_t callback,
+                                 void *context, const struct can_filter *filter)
+{
+    const hpm_can_data_t *data = dev->data;
+    const uint32_t expected = data->can_filter_count;
+    const int id = hpm_can_driver_api.add_rx_filter(dev, callback, context, filter);
+    if (id < 0 || (uint32_t)id != expected || expected >= data->can_filter_count ||
+        data->rx_cb[id] != callback || data->rx_cb_arg[id] != context) {
+        return -ENOSPC; /* The HPM port recognizes only this failure return. */
+    }
+    return id;
+}
+
+static int add_bus_rx_filter(const struct device *dev, can_rx_callback_t callback,
+                             void *context, const struct can_filter *filter)
+{
+    const CO_CANrx_t *slot = sdo_client_rx_slot(dev);
+    if (slot == NULL || slot->ident != filter->id || slot->mask != filter->mask) {
+        return install_bus_rx_filter(dev, callback, context, filter);
+    }
+    if (filter->flags != 0U || filter->mask != CAN_STD_ID_MASK ||
+        (filter->id != 0U && (filter->id <= CO_CAN_ID_SDO_SRV ||
+                              filter->id >= CO_CAN_ID_SDO_CLI))) {
+        return -ENOSPC;
+    }
+    int id = slot->filter_id;
+    if (id == -ENOSPC) {
+        const struct can_filter range = {
+            .id = CO_CAN_ID_SDO_SRV, .mask = CANOPEN_MASTER_SDO_RESPONSE_MASK
+        };
+        id = install_bus_rx_filter(dev, callback, context, &range);
+    }
+    const hpm_can_data_t *data = dev->data;
+    if (id < 0 || (uint32_t)id >= data->can_filter_count ||
+        data->filter_list[id].index != (uint32_t)id ||
+        data->filter_list[id].code != CO_CAN_ID_SDO_SRV ||
+        data->filter_list[id].mask != ~CANOPEN_MASTER_SDO_RESPONSE_MASK ||
+        data->rx_cb[id] != callback || data->rx_cb_arg[id] != context) {
+        return -ENOSPC;
+    }
+    return id;
+}
+
+static void remove_bus_rx_filter(const struct device *dev, int filter_id)
+{
+    const CO_CANrx_t *slot = sdo_client_rx_slot(dev);
+    if (slot == NULL || slot->filter_id != filter_id) {
+        hpm_can_driver_api.remove_rx_filter(dev, filter_id);
+    }
 }
 
 static void expand_canopen_rx_observer_capacity(canopen_master_service_t *service)
@@ -774,6 +857,10 @@ static bool request_sdo_write_impl(canopen_master_service_t *service,
     request.preserve_order = canopen_master_sdo_write_requires_order(index);
 
     taskENTER_CRITICAL();
+    if (service->downloads_inhibited) {
+        taskEXIT_CRITICAL();
+        return false;
+    }
     for (uint8_t i = 0U; i < service->command_queue_count; ++i) {
         uint8_t slot = (uint8_t)((service->command_queue_tail + i) %
                                  CANOPEN_MASTER_COMMAND_QUEUE_CAPACITY);
@@ -1255,6 +1342,23 @@ bool canopen_master_service_cancel_pdo_group(canopen_master_service_t *service,
     }
     taskEXIT_CRITICAL();
     return true;
+}
+
+void canopen_master_service_inhibit_downloads(canopen_master_service_t *service,
+                                              bool inhibit)
+{
+    if (service == NULL) {
+        return;
+    }
+    taskENTER_CRITICAL();
+    service->downloads_inhibited = inhibit;
+    if (inhibit) {
+        service->snapshot.dropped_command_count += service->command_queue_count;
+        service->command_queue_count = 0U;
+        service->command_queue_head = 0U;
+        service->command_queue_tail = 0U;
+    }
+    taskEXIT_CRITICAL();
 }
 
 void canopen_master_service_cancel_realtime_pdo(canopen_master_service_t *service)
@@ -2088,6 +2192,10 @@ static bool start_sdo_upload(canopen_master_service_t *service,
     service->active_sdo_node_id = node_id;
     service->active_sdo_index = index;
     service->active_sdo_subindex = subindex;
+    service->active_sdo_start_ms = service->callback_now_ms;
+    if (node_id == ECU_CANOPEN_STEER_RR_NODE_ID) {
+        service->active_sdo_boot_count = service->snapshot.node_feedback[node_id].bootup_count;
+    }
 
     CO_SDO_return_t setup_result =
         CO_SDOclient_setup(&co->SDOclient[0],
@@ -2261,6 +2369,19 @@ static void finish_sdo_upload(canopen_master_service_t *service,
         service->snapshot.sdo_upload_count++;
         service->snapshot.last_sdo_size = (uint8_t)read_size;
         service->snapshot.last_sdo_value = read_le_u32(data, read_size);
+        if (service->snapshot.bus == CANOPEN_MASTER_BUS_CAN2 &&
+            service->active_sdo_node_id == ECU_CANOPEN_STEER_RR_NODE_ID &&
+            service->active_sdo_index == ECU_CANOPEN_OBJ_STATUSWORD &&
+            service->active_sdo_subindex == 0U && read_size == 2U) {
+            /* Do not touch the ISR-owned TPDO snapshot. Age a response from
+             * the start of the transaction, never its (possibly late) ACK. */
+            taskENTER_CRITICAL();
+            service->node8_statusword = (uint16_t)service->snapshot.last_sdo_value;
+            service->node8_status_ms = service->active_sdo_start_ms;
+            service->node8_status_boot_count = service->active_sdo_boot_count;
+            service->node8_status_valid = true;
+            taskEXIT_CRITICAL();
+        }
         service->snapshot.last_sdo_abort_code = 0U;
         service->snapshot.last_error = 0;
         service->sdo_offline_since_ms = 0U;
@@ -2788,6 +2909,15 @@ bool canopen_master_service_init(canopen_master_service_t *service,
     }
     expand_canopen_rx_observer_capacity(service);
 
+    /* Install before CO_SDOclient_init. This does not depend on GNU linker
+     * wrapping, which the SEGGER linker does not inherit from sdk_ld_options. */
+    struct device *dev = &hpm_canopen_dev[service->can_index];
+    struct can_driver_api *driver = &s_bus_driver[service->can_index];
+    *driver = hpm_can_driver_api;
+    driver->add_rx_filter = add_bus_rx_filter;
+    driver->remove_rx_filter = remove_bus_rx_filter;
+    dev->api = driver;
+
     uint32_t err_info = 0U;
     result = CO_CANopenInit(co,
                             NULL,
@@ -2987,9 +3117,17 @@ void canopen_master_service_process_background(canopen_master_service_t *service
      * before servicing the current SDO state so manual bench commands cannot be
      * starved by the cyclic upload sweep.
      */
-    handle_debug_command(service);
+    if (!service->downloads_inhibited) {
+        handle_debug_command(service);
+    }
 
-    if (service->sdo_download_active) {
+    if (service->sdo_download_active && service->downloads_inhibited) {
+        /* The stack is selected and locked here. Never progress an old
+         * enable/calibration transaction after its owner requested a stop. */
+        CO_SDOclientClose(&co->SDOclient[0]);
+        service->sdo_download_active = false;
+        service->snapshot.sdo_download_abort_count++;
+    } else if (service->sdo_download_active) {
         finish_sdo_download(service, elapsed_us);
     } else if (service->sdo_active) {
         finish_sdo_upload(service, elapsed_us);
@@ -3097,11 +3235,17 @@ bool canopen_master_service_get_node_feedback(const canopen_master_service_t *se
                 node8_tpdo1_acceptance_workaround_enabled() &&
                 out->feedback_fresh && !out->tpdo1_fresh &&
                 out->tpdo1_rx_count == 0U) {
-                /* Commissioning-only compatibility for the known Node8 filter
-                 * limitation.  This does not fabricate status/fault values and
-                 * is accepted only until a real TPDO1 has ever been observed.
-                 */
-                out->tpdo1_fresh = true;
+                /* A 6041 readback is not a TPDO1 current/fault sample. */
+                taskENTER_CRITICAL();
+                if (service->node8_status_valid &&
+                    service->node8_status_boot_count == out->bootup_count &&
+                    (uint32_t)(now_ms - service->node8_status_ms) <=
+                        ECU_CANOPEN_TPDO1_STATUS_TIMEOUT_MS) {
+                    out->statusword = service->node8_statusword;
+                    out->statusword_sdo_ms = service->node8_status_ms;
+                    out->statusword_from_sdo = true;
+                }
+                taskEXIT_CRITICAL();
             }
             return true;
         }

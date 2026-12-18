@@ -40,6 +40,7 @@ typedef struct {
     can_bus_service_t can1_power;
     power_device_state_t power_device;
     power_device_snapshot_t power_snapshot;
+    bms_status_mailbox_t bms_status_mailbox;
     canopen_master_service_t can2_motion_canopen;
     canopen_master_service_t can3_lift_hydraulic_canopen;
     commissioning_debug_context_t commissioning_debug;
@@ -60,12 +61,16 @@ typedef struct {
     safety_snapshot_mailbox_t safety_snapshot_mailbox;
     ecu_hardware_feedback_snapshot_t hardware_feedback;
     vehicle_actuator_command_t final_command;
+    bool adjust_neutral_seen; /* Vehicle task only, shared decision for both buses. */
     vehicle_executor_state_t executor;
     vehicle_state_snapshot_t vehicle_state;
     ipc_snapshot_t cpu0_snapshot;
     status_led_service_t status_led;
     uint32_t last_debug_monitor_ms;
     uint32_t last_can3_feedback_sync_ms;
+#if ECU_BUILD_PROFILE_WHOLE_VEHICLE_MOTION
+    uint32_t pre_hv_window_closed; /* One-way latch, cleared only at cold boot. */
+#endif
 } ecu_runtime_context_t;
 
 static ecu_runtime_context_t s_runtime;
@@ -219,6 +224,62 @@ static void remote_sbus_sample_from_service(const sbus_service_snapshot_t *servi
     out->last_frame_ms = service->last_frame_ms;
 }
 
+#if ECU_BUILD_PROFILE_WHOLE_VEHICLE_MOTION
+static void close_pre_hv_window(void)
+{
+    /* CAN1, CAN2 and remote can each independently invalidate cold startup. */
+    __atomic_store_n(&s_runtime.pre_hv_window_closed, 1U, __ATOMIC_RELEASE);
+}
+
+static bool drive_standstill_is_current(uint32_t now_ms)
+{
+    /* The commissioning freshness window is longer than the complete neutral
+     * hold. A single pre-stop TPDO must not qualify an entire re-arm. Use the
+     * existing post-command TPDO bound and coherent per-node reads, including
+     * when the publishing CAN2 task itself has stalled. */
+    if (!s_runtime.hardware_feedback.can2_motion_online) {
+        return false;
+    }
+    for (uint8_t node = ECU_CANOPEN_DRIVE_FR_NODE_ID;
+         node <= ECU_CANOPEN_DRIVE_RR_NODE_ID; ++node) {
+        canopen_node_feedback_t feedback;
+        if (!canopen_master_service_get_node_feedback(
+                &s_runtime.can2_motion_canopen, node, &feedback) ||
+            !feedback.feedback_fresh || feedback.fault_latched != 0U ||
+            !control_snapshot_timestamp_is_fresh(
+                now_ms, feedback.last_tpdo0_ms,
+                ECU_STEER_REMOTE_COMMISSION_POST_COMMAND_TPDO_TIMEOUT_MS) ||
+            feedback.actual_velocity_units > ECU_CAN2_ZERO_SPEED_VELOCITY_UNITS ||
+            feedback.actual_velocity_units < -ECU_CAN2_ZERO_SPEED_VELOCITY_UNITS) {
+            return false;
+        }
+    }
+    return true;
+}
+#endif
+
+static void publish_bms_status(void)
+{
+    const power_device_snapshot_t *power = &s_runtime.power_snapshot;
+    bms_contactor_status_t status = BMS_STATUS_UNAVAILABLE;
+    if (power->can1_online && power->bms_online && power->bms.valid) {
+        status = power->bms.positive_contactor_closed && power->bms.negative_contactor_closed ?
+                 BMS_CONTACTORS_CLOSED : BMS_CONTACTORS_NOT_READY;
+    }
+    bms_status_mailbox_publish(&s_runtime.bms_status_mailbox, &status, power->bms_last_rx_ms);
+}
+
+static bms_contactor_status_t current_bms_status(uint32_t now_ms)
+{
+    bms_contactor_status_t status;
+    uint32_t received_ms;
+    if (!bms_status_mailbox_read(&s_runtime.bms_status_mailbox, &status, &received_ms) ||
+        !control_snapshot_timestamp_is_fresh(now_ms, received_ms, ECU_POWER_BMS_STATUS_TIMEOUT_MS)) {
+        return BMS_STATUS_UNAVAILABLE;
+    }
+    return status;
+}
+
 static void build_remote_preconditions(const remote_input_snapshot_t *input,
                                        const remote_control_request_t *previous_remote,
                                        const vehicle_safety_snapshot_t *safety,
@@ -230,10 +291,9 @@ static void build_remote_preconditions(const remote_input_snapshot_t *input,
     out->estop_latched = safety->estop_latched;
     out->a_class_fault = safety->a_class_fault;
     out->zero_speed = s_runtime.hardware_feedback.zero_speed_confirmed;
-    /* No independent brake-applied input exists on the current ECU wiring.
-     * Do not derive mechanical brake state from the last requested command.
-     */
-    out->brake_applied = false;
+    /* The board has no independent brake-applied input. This permission
+     * is a software interlock only, never a physical brake observation. */
+    out->standstill_permitted = false;
 #if ECU_BUILD_PROFILE_STEER4_REMOTE_90
     /* V10 steering-only commissioning never enables drive velocity PDOs or ECU
      * brake outputs.  Allow the remote ESTOP latch to be reset on the bench even
@@ -242,42 +302,37 @@ static void build_remote_preconditions(const remote_input_snapshot_t *input,
      * feedback, RAM calibration and neutral entry.
      */
     out->zero_speed = true;
-    out->brake_applied = true;
+    out->standstill_permitted = true;
 #endif
 #if ECU_BUILD_PROFILE_WHOLE_VEHICLE_MOTION
-    /* The ECU board has no dedicated brake-applied feedback.  Once high
-     * voltage has been requested, whole-vehicle debug uses fresh TPDO actual
-     * velocity from all four drive motors as the only zero-speed source.
-     *
-     * Before high voltage is requested, the drives may not yet publish TPDOs.
-     * Treat the machine as stopped only for the narrow startup/ESTOP-clear
-     * interlock when the operator is holding throttle low and no previous
-     * high-voltage command is active.  This avoids a commissioning deadlock:
-     * without this pre-HV window, a boot-time SBUS timeout latch could require
-     * drive TPDO zero speed before the logical high-voltage request can power
-     * those drives through the BMS/power path.
-     */
+    /* Only initial P/neutral authorization can precede drive feedback. Dropping
+     * an HV request during an emergency must never reopen this exception. */
+    if (previous_remote->high_voltage_enable_request ||
+        s_runtime.final_command.high_voltage_enable ||
+        s_runtime.final_command.high_voltage_feedback_ready ||
+        s_runtime.executor.high_voltage_relay_latched) {
+        close_pre_hv_window();
+    }
     bool pre_hv_stationary_window =
-        !s_runtime.final_command.high_voltage_enable &&
-        !s_runtime.power_snapshot.high_voltage_requested &&
+        __atomic_load_n(&s_runtime.pre_hv_window_closed, __ATOMIC_ACQUIRE) == 0U &&
+        input->gear == REMOTE_POS_CENTER &&
+        input->steering == REMOTE_POS_CENTER &&
         input->throttle == REMOTE_POS_LOW &&
         !out->a_class_fault;
-    if (pre_hv_stationary_window) {
-        out->zero_speed = true;
-        out->brake_applied = true;
-    } else {
-        out->brake_applied = out->zero_speed;
-    }
+    out->standstill_permitted = pre_hv_stationary_window ||
+        (out->zero_speed && drive_standstill_is_current(input->now_ms));
 #endif
     out->brake_release_confirmed = s_runtime.hardware_feedback.brake_release_confirmed;
-    out->throttle_low = input->throttle == REMOTE_POS_LOW;
+    /* The LOW switch band overlaps the proportional throttle start. */
+    out->throttle_low = input->throttle == REMOTE_POS_LOW && input->throttle_per_mille == 0;
     out->steering_neutral = input->steering == REMOTE_POS_CENTER;
     out->adjustment_active = previous_remote->adjust_state != ADJUST_STATE_IDLE;
     out->active_transition = false;
     out->external_auto_request_valid = s_runtime.auto_request.valid;
     out->power_ready = s_runtime.hardware_feedback.power_ready;
     out->low_voltage_ok = s_runtime.hardware_feedback.low_voltage_ok;
-    out->can1_power_online = s_runtime.hardware_feedback.can1_power_online;
+    /* DCDC traffic alone is not permission to request the battery key. */
+    out->can1_power_online = current_bms_status(input->now_ms) != BMS_STATUS_UNAVAILABLE;
     out->hydraulic_stopped = s_runtime.hardware_feedback.hydraulic_stopped;
     out->requested_gear = previous_remote->requested_gear;
     out->active_gear = previous_remote->active_gear;
@@ -300,13 +355,17 @@ static void refresh_can2_feedback(void)
         if (!feedback->feedback_fresh || feedback->fault_latched != 0U) {
             all_drive_feedback_fresh = false;
             all_drive_zero_speed = false;
-            break;
+            /* Check every other node too: motion on any wheel invalidates the
+             * startup exception even if another drive is missing. */
         }
         if (feedback->actual_velocity_units >
                 ECU_CAN2_ZERO_SPEED_VELOCITY_UNITS ||
             feedback->actual_velocity_units <
                 -ECU_CAN2_ZERO_SPEED_VELOCITY_UNITS) {
             all_drive_zero_speed = false;
+#if ECU_BUILD_PROFILE_WHOLE_VEHICLE_MOTION
+            close_pre_hv_window();
+#endif
         }
     }
 
@@ -329,6 +388,15 @@ static void refresh_power_feedback(void)
 {
     const ecu_hardware_config_t *config = ecu_hardware_config_default();
     power_device_get_snapshot(&s_runtime.power_device, &s_runtime.power_snapshot);
+    publish_bms_status();
+#if ECU_BUILD_PROFILE_WHOLE_VEHICLE_MOTION
+    if (s_runtime.power_snapshot.high_voltage_requested ||
+        (s_runtime.power_snapshot.bms.valid &&
+         (s_runtime.power_snapshot.bms.positive_contactor_closed ||
+          s_runtime.power_snapshot.bms.negative_contactor_closed))) {
+        close_pre_hv_window();
+    }
+#endif
 
     if (config->power_protocol == ECU_POWER_PROTOCOL_DISABLED) {
         s_runtime.hardware_feedback.power_ready = false;
@@ -347,11 +415,9 @@ static void refresh_power_feedback(void)
          s_runtime.power_snapshot.dcac_online);
 }
 
-static bool bms_high_voltage_feedback_ready(void)
+static bool bms_high_voltage_feedback_ready(uint32_t now_ms)
 {
-    return s_runtime.power_snapshot.bms.valid &&
-           s_runtime.power_snapshot.bms.positive_contactor_closed &&
-           s_runtime.power_snapshot.bms.negative_contactor_closed;
+    return current_bms_status(now_ms) == BMS_CONTACTORS_CLOSED;
 }
 
 static void refresh_lift_hydraulic_feedback(void)
@@ -418,6 +484,7 @@ static void build_runtime_monitor_snapshot(uint32_t now_ms,
     out->sbus_connected = s_runtime.sbus_snapshot.connected;
     out->sbus_failsafe = s_runtime.sbus_snapshot.failsafe;
     out->sbus_frame_lost = s_runtime.sbus_snapshot.frame_lost;
+    out->traction_quality = s_runtime.remote_request.traction_quality;
     out->sbus_channel17 = s_runtime.sbus_snapshot.channel17;
     out->sbus_channel18 = s_runtime.sbus_snapshot.channel18;
     for (uint32_t channel = 0U; channel < ECU_SBUS_CHANNEL_COUNT; ++channel) {
@@ -647,6 +714,15 @@ static void build_runtime_monitor_snapshot(uint32_t now_ms,
         s_runtime.executor.can2_recovery_steer_sync_pending;
     out->can2_partial_group_recovery_count =
         s_runtime.executor.can2_partial_group_recovery_count;
+    out->can2_stop_phase = s_runtime.executor.can2_stop_phase;
+    out->can2_stop_awaiting_nodes = s_runtime.executor.can2_stop_awaiting_nodes;
+    /* Read the counter and mask from one CAN2 publication, without masking interrupts. */
+    uint32_t retry_event = __atomic_load_n(&s_runtime.executor.steer_endpoint_retry_event,
+                                            __ATOMIC_ACQUIRE);
+    out->steer_endpoint_retry_mask = (uint8_t)retry_event;
+    out->steer_endpoint_retry_count = retry_event >> 8;
+    out->can2_reference_uncertain = s_runtime.executor.can2_reference_uncertain;
+    out->can2_command_stale_count = s_runtime.executor.can2_command_stale_count;
     out->presteer_drive_hold_active =
         s_runtime.executor.presteer_drive_hold_active;
     out->presteer_target_reached =
@@ -842,17 +918,13 @@ void ecu_task_can2_motion_step(uint32_t now_ms)
 {
     ecu_runtime_init_once(now_ms);
 
-    /* CAN2 motion RPDOs are the lowest-level steering/drive realtime path.
-     * Service TX-complete first, flush the latest coherent vehicle snapshot,
-     * then pump the PDO scheduler several times before allowing lower-priority
-     * CANopenNode SDO/NMT/background work.  This keeps an arm+trigger steering
-     * group inside the current 2 ms task tick when the CAN controller is ready.
-     */
-    canopen_master_service_process_realtime_pdo(&s_runtime.can2_motion_canopen,
-                                                now_ms);
+    /* Read the safety decision before draining any old group: the pump can
+     * transmit an entire group, including its trigger SYNC, in one pass. */
     (void)vehicle_command_executor_flush_can2_motion(&s_runtime.executor,
                                                      &s_runtime.can2_motion_canopen,
                                                      now_ms);
+    canopen_master_service_process_realtime_pdo(&s_runtime.can2_motion_canopen,
+                                                now_ms);
     bool zero_calibration_active =
         s_runtime.executor.steer_zero_calibration_state !=
             (uint8_t)MOTION_STEER_ZERO_CAL_IDLE;
@@ -986,7 +1058,17 @@ void ecu_task_vehicle_control_step(uint32_t now_ms)
      * the battery-key high-voltage request output; MOS8 remains reserved.
      */
     s_runtime.final_command.high_voltage_feedback_ready =
-        bms_high_voltage_feedback_ready();
+        bms_high_voltage_feedback_ready(now_ms);
+#if ECU_BUILD_PROFILE_WHOLE_VEHICLE_MOTION
+    /* Even one contactor closes the cold-start exception permanently. If
+     * the key is off, acquire real standstill feedback in the disabled state
+     * instead of waiting for the second contactor before polling CAN2. */
+    s_runtime.final_command.can2_feedback_required =
+        !s_runtime.final_command.high_voltage_enable &&
+        __atomic_load_n(&s_runtime.pre_hv_window_closed, __ATOMIC_ACQUIRE) != 0U;
+#endif
+    safety_manager_guard_adjustment(&s_runtime.adjust_neutral_seen, &remote_request,
+                                    &s_runtime.final_command);
     (void)vehicle_command_executor_apply(&s_runtime.executor, &executor_io,
                                          &s_runtime.final_command, now_ms);
     vehicle_state_publish(&s_runtime.vehicle_state,

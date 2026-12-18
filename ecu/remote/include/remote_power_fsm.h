@@ -16,7 +16,8 @@ typedef enum {
     REMOTE_POWER_BLOCK_ARM_NOT_READY       = (1U << 4),
     REMOTE_POWER_BLOCK_ESTOP_LATCHED       = (1U << 5),
     REMOTE_POWER_BLOCK_A_CLASS_FAULT       = (1U << 6),
-    REMOTE_POWER_BLOCK_CAN1_POWER_OFFLINE  = (1U << 7)
+    REMOTE_POWER_BLOCK_CAN1_POWER_OFFLINE  = (1U << 7),
+    REMOTE_POWER_BLOCK_CH4_RETURN          = (1U << 8)
 } remote_power_block_t;
 
 typedef struct {
@@ -28,6 +29,7 @@ typedef struct {
     bool high_voltage_disable_request;
     bool orderly_shutdown_request;
     bool request_rejected;
+    bool require_center;
     diag_code_t diagnostic;
 } remote_power_fsm_t;
 
@@ -43,9 +45,8 @@ void remote_power_fsm_init(remote_power_fsm_t *fsm, uint32_t now_ms);
  *
  * CH4 high held for config->power_long_press_ms requests high voltage.
  * CH4 low held for config->power_long_press_ms requests high-voltage release.
- * The release request is emitted even if orderly shutdown preconditions reject
- * the higher-level state transition, because the logical high-voltage request
- * must not remain latched after the operator explicitly disables high voltage.
+ * A new enable needs a fresh physical center after arming or rejection.
+ * Release retains the battery key until orderly shutdown conditions hold.
  * The field value is 350 ms. CH4 high uses the shared
  * ECU_SBUS_PPM_HIGH_MIN..ECU_SBUS_PPM_HIGH threshold range, so the power
  * gesture remains calibration-owned rather than duplicated here.

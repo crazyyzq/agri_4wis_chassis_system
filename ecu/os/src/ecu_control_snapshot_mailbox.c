@@ -54,3 +54,6 @@ DEFINE_DOUBLE_BUFFER_MAILBOX(remote_request_mailbox,
 DEFINE_DOUBLE_BUFFER_MAILBOX(safety_snapshot_mailbox,
                              safety_snapshot_mailbox_t,
                              vehicle_safety_snapshot_t)
+DEFINE_DOUBLE_BUFFER_MAILBOX(bms_status_mailbox,
+                             bms_status_mailbox_t,
+                             bms_contactor_status_t)

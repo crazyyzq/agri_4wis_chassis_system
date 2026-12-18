@@ -37,6 +37,7 @@ typedef struct {
     uint32_t sbus_decode_error_count;
     uint32_t sbus_uart_error_count;
     uint32_t sbus_last_frame_ms;
+    remote_traction_quality_t traction_quality;
 
     uint32_t can2_rx_count;
     uint32_t can2_error_count;
@@ -179,6 +180,12 @@ typedef struct {
     bool can2_partial_group_recovery_active;
     bool can2_recovery_steer_sync_pending;
     uint32_t can2_partial_group_recovery_count;
+    uint8_t can2_stop_phase;
+    uint8_t can2_stop_awaiting_nodes;
+    uint8_t steer_endpoint_retry_mask;
+    uint32_t steer_endpoint_retry_count;
+    bool can2_reference_uncertain;
+    uint32_t can2_command_stale_count;
     bool presteer_drive_hold_active;
     bool presteer_target_reached;
     bool track_assist_steer_approximately_ready;

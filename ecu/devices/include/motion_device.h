@@ -5,9 +5,11 @@
 #include <stdint.h>
 
 #include "canopen_master_service.h"
+#include "can2_stop.h"
 #include "ecu_config.h"
 #include "ecu_types.h"
 #include "motion_setpoint_shaper.h"
+#include "steer_endpoint.h"
 #include "steering_transition_planner.h"
 #include "vehicle_types.h"
 
@@ -78,6 +80,9 @@ typedef enum {
 } motion_steer_zero_calibration_state_t;
 
 typedef struct {
+    can2_stop_state_t stop;
+    uint32_t observed_bus_off_count;
+    uint32_t last_node8_status_request_ms;
     uint32_t apply_count;
     uint32_t skipped_count;
     uint32_t last_motion_command_sequence;
@@ -103,6 +108,7 @@ typedef struct {
     uint32_t steer_last_allowed_to_inhibited_ms;
     bool steer_safe_stop_pending;
     uint32_t steer_group_complete_count;
+    steer_endpoint_t steer_endpoint;
     uint32_t steer_group_failure_count;
     motion_steer_profile_setup_state_t steer_profile_setup_state;
     uint8_t steer_profile_setup_axis;
@@ -198,6 +204,7 @@ typedef struct {
     uint8_t can2_stale_feedback_mask;
     bool can2_partial_group_recovery_active;
     bool can2_recovery_steer_sync_pending;
+    bool can2_wait_new_traction_command;
     uint32_t can2_recovery_steer_group_sequence;
     uint32_t can2_partial_group_recovery_start_ms;
     uint32_t can2_partial_group_ready_since_ms;
@@ -227,6 +234,7 @@ typedef struct {
     bool drive_pending_velocity[ECU_WHEEL_COUNT];
     bool drive_realtime_enabled[ECU_WHEEL_COUNT];
     bool presteer_drive_hold_active;
+    uint32_t presteer_feedback_after_ms;
     bool presteer_target_reached;
     bool track_assist_steer_approximately_ready;
     uint8_t track_assist_overspeed_mask;
@@ -257,7 +265,6 @@ typedef struct {
     int32_t steer_commanded_target_counts[ECU_WHEEL_COUNT];
     int32_t steer_commanded_velocity_counts_per_sec[ECU_WHEEL_COUNT];
     int32_t steer_group_commanded_speed_counts_per_sec;
-    bool steer_ackermann_linked;
     motion_steer_follow_band_t steer_follow_band;
     steering_transition_planner_t steer_transition_planner;
     bool steer_pending_target[ECU_WHEEL_COUNT];
@@ -309,10 +316,8 @@ bool motion_device_get_effective_steer_calibration(
  *
  * Units: speed is m/s, steering is degrees, brake_release is logical.
  * Dependencies: CAN2 service and project drive/steer CANopen mappings.
- * Timing: unchanged commands are periodically re-queued because a successful
- * local SDO enqueue does not guarantee the remote drive accepted the transfer.
- * Failure behavior: returns one aggregate result after attempting configured
- * wheel commands; safety decisions are not made here.
+ * CAN2 takes one coherent command snapshot, updates device targets and handles
+ * stop ownership here. Local acceptance is not drive acknowledgement.
  */
 ecu_device_apply_result_t motion_device_apply(motion_device_state_t *state,
                                               canopen_master_service_t *canopen,
@@ -321,12 +326,10 @@ ecu_device_apply_result_t motion_device_apply(motion_device_state_t *state,
                                               uint32_t command_sequence,
                                               uint32_t now_ms);
 
-/* Flush realtime steering PDOs from the latest cached motion command.
+/* Flush realtime motion PDOs from the latest cached motion command.
  *
- * The vehicle task calls motion_device_apply() to cache one coherent four-wheel
- * target.  The CAN2 motion task calls this function at the bus cadence; it owns
- * all steering RPDO transmissions and never waits for one axis to complete
- * before updating the other axes.
+ * CAN2 calls both apply and flush at bus cadence. The vehicle task only
+ * publishes commands; it never submits a PDO or changes an in-flight group.
  */
 ecu_device_apply_result_t motion_device_flush_realtime(motion_device_state_t *state,
                                                        canopen_master_service_t *canopen,

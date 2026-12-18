@@ -96,9 +96,8 @@ def test_steering_remote_follow_uses_latest_target_trajectory_not_raw_jitter(roo
     assert "current_velocity_counts_per_sec" in shaper_c
     assert "output_velocity_counts_per_sec" in shaper_c
     assert "approach_nonnegative" not in shaper_c
-    assert "bool group_settled" in shaper_c
-    assert "bool axis_settled" not in shaper_c
-    assert "advance_steering_common_progress" in shaper_c
+    assert "*output_group_speed_counts_per_sec = 0;" not in shaper_c
+    assert "bool axis_settled" in shaper_c
     assert "band == MOTION_STEER_FOLLOW_BAND_HOLD" not in shaper_c
     steer_gate_fn = motion_c.split(
         "static bool motion_device_update_steer_safety_gate", 1
@@ -766,7 +765,7 @@ def test_servo_drive_adapter_is_device_level_and_cmake_owned(root: pathlib.Path)
     assert "ECU_LIFT_MM_TO_COUNTS" in config_h
     assert "#define ECU_LIFT_ENCODER_COUNTS_PER_REV              (131072.0f)" in config_h
     assert "#define ECU_LIFT_MOTOR_REVS_PER_MM                   (2.0f)" in config_h
-    assert "#define ECU_REMOTE_MAX_HEIGHT_RATE_MM_S   (20.0f)" in config_h
+    assert "#define ECU_REMOTE_MAX_HEIGHT_RATE_MM_S   ECU_LIFT_INTERPOLATION_SPEED_MM_S" in config_h
     assert "ECU_LIFT_ENCODER_COUNTS_PER_REV * ECU_LIFT_MOTOR_REVS_PER_MM" in config_h
     assert "ECU_LIFT_PROFILE_VELOCITY_UNITS_PER_MM_S" not in config_h
     assert "ECU_LIFT_PROFILE_ACCEL_UNITS_PER_RPS2" not in config_h
@@ -1955,10 +1954,12 @@ def test_whole_vehicle_motion_profile_uses_tpdo_feedback_for_zero_speed(root: pa
         "feedback->actual_velocity_units",
         "ECU_CAN2_ZERO_SPEED_VELOCITY_UNITS",
         "pre_hv_stationary_window",
-        "!s_runtime.final_command.high_voltage_enable",
-        "!s_runtime.power_snapshot.high_voltage_requested",
+        "close_pre_hv_window",
+        "s_runtime.executor.high_voltage_relay_latched",
+        "s_runtime.power_snapshot.high_voltage_requested",
         "input->throttle == REMOTE_POS_LOW",
-        "out->brake_applied = out->zero_speed",
+        "out->standstill_permitted = pre_hv_stationary_window",
+        "out->zero_speed && drive_standstill_is_current",
     ]:
         assert token in tasks_c, token
 
@@ -2725,14 +2726,17 @@ def test_can3_lift_direction_change_clears_buffer_outside_operation_enabled(
         "                LIFT_INTERP_DIRECTION_HOLD,"
     ) in lift_c
     assert "ECU_LIFT_INTERPOLATION_SPEED_COUNTS_PER_SEC \\" in config_h
-    assert "(ECU_LIFT_MM_TO_COUNTS * 20.0f)" in config_h
+    assert "(ECU_LIFT_MM_TO_COUNTS * ECU_LIFT_INTERPOLATION_SPEED_MM_S)" in config_h
     assert "ECU_LIFT_INTERPOLATION_ACCEL_COUNTS_PER_SEC2" in config_h
     assert "(ECU_LIFT_MM_TO_COUNTS * 8.0f)" in config_h
-    assert "#define ECU_LIFT_PROFILE_VELOCITY_UNITS             (53000000)" in config_h
+    assert "#define ECU_LIFT_INTERPOLATION_SPEED_MM_S             (10.0f)" in config_h
+    profile = config_h.split("#define ECU_LIFT_PROFILE_VELOCITY_UNITS", 1)[1].split("#endif", 1)[0]
+    assert "ECU_LIFT_INTERPOLATION_SPEED_COUNTS_PER_SEC" in profile
+    assert "ECU_CANOPEN_VELOCITY_UNITS_PER_COUNT_PER_SEC" in profile
     assert "#define ECU_LIFT_PROFILE_ACCEL_UNITS                (250000)" in config_h
     assert "ECU_LIFT_FOLLOWING_ERROR_WINDOW_COUNTS \\" in config_h
     assert "(ECU_LIFT_MM_TO_COUNTS * 10.0f)" in config_h
-    assert "feedback-governed target generation" in config_h
+    assert "three preloaded stationary points" in config_h
     assert "ECU_LIFT_FINAL_SPREAD_TOLERANCE_COUNTS \\" in config_h
     assert "(ECU_LIFT_MM_TO_COUNTS * 3.0f)" in config_h
     assert "ECU_LIFT_RUNNING_SPREAD_WARNING_COUNTS \\" in config_h
@@ -2900,10 +2904,10 @@ def test_can3_lift_clears_vendor_fault_and_recovers_without_transport_reset(
     assert "state->lift_axis_fault_mask" in refresh
     assert "axis_fault" in refresh
 
-    running = lift_c.split("static bool queue_lift_interpolation_group", 1)[1]
-    running = running.split("static bool queue_lift_interpolation_trigger", 1)[0]
-    fault_block = running.split("state->lift_axis_fault_mask != 0U", 1)[1]
-    fault_block = fault_block.split("if (state->lift_feedback_missing_since_ms", 1)[0]
+    process = lift_c.split("static bool process_lift_interpolation", 1)[1]
+    fault_block = process.split("if (lift_output_in_progress(", 1)[1].split(
+        "if (state->lift_disable_pending", 1)[0]
+    assert "state->lift_axis_fault_mask != 0U" in fault_block
     assert "queue_lift_axis_fault_disable" in fault_block
     assert "recover_lift_transport_state" not in fault_block
     fault_disable = lift_c.split("static bool queue_lift_axis_fault_disable", 1)[1]
@@ -2941,26 +2945,23 @@ def test_can3_lift_setup_failure_retries_without_reinitializing_can_controller(
     assert "recover_lift_control_state" in fault_state
 
 
-def test_can3_lift_missing_tpdo0_pauses_interpolation_instead_of_disabling_axes(
+def test_can3_lift_brief_feedback_gap_defers_but_timeout_disables_all_axes(
     root: pathlib.Path,
 ) -> None:
     lift_h = read(root, "ecu/devices/include/lift_hydraulic_device.h")
     lift_c = read(root, "ecu/devices/src/lift_hydraulic_device.c")
 
     assert "lift_feedback_missing_since_ms" in lift_h
-    running = lift_c.split("static bool queue_lift_interpolation_group", 1)[1].split(
-        "static void begin_lift_leveling", 1
-    )[0]
-    missing_feedback_block = running.split(
-        "if (!refresh_lift_feedback(state, canopen, config, now_ms))", 1
-    )[1].split("update_lift_position_range_masks(state)", 1)[0]
+    process = lift_c.split("static bool process_lift_interpolation", 1)[1]
+    missing_feedback_block = process.split(
+        "if (!fresh && !state->lift_disable_pending)", 1
+    )[1].split("if (fresh)", 1)[0]
     assert "state->lift_feedback_missing_since_ms = now_ms" in missing_feedback_block
-    assert "recover_lift_transport_state(state, canopen, now_ms)" in missing_feedback_block
-    assert "ECU_CANOPEN_LIFT_SETUP_TIMEOUT_MS" in missing_feedback_block
-    non_fault_missing = missing_feedback_block.split(
-        "if (state->lift_feedback_missing_since_ms == 0U)", 1
-    )[1]
-    assert "SERVO_DRIVE_CONTROL_DISABLE_VOLTAGE" not in non_fault_missing
+    before, after = missing_feedback_block.split("ECU_CANOPEN_LIFT_FEEDBACK_TIMEOUT_MS", 1)
+    assert "queue_lift_axis_fault_disable" not in before
+    assert "queue_lift_axis_fault_disable" in after
+    assert "recover_lift_transport_state" not in missing_feedback_block
+    assert "return true;" in after
 
 
 def test_can3_lift_progress_stall_soft_recovers_without_axis_disable(
@@ -3058,9 +3059,10 @@ def test_can3_lift_waits_for_post_sync_feedback_before_advancing_target(
         "ECU_CANOPEN_LIFT_POST_SYNC_RETRY_MS",
         "original_baseline_count",
         "ECU_CANOPEN_LIFT_FEEDBACK_TIMEOUT_MS",
-        "recover_lift_transport_state",
+        "queue_lift_axis_fault_disable",
     ]:
         assert token in barrier, token
+    assert barrier.index("queue_lift_axis_fault_disable") < barrier.index("submit_lift_target_group")
 
     running = lift_c.split(
         "static bool queue_lift_interpolation_group", 1
@@ -3123,7 +3125,8 @@ def test_can3_lift_waits_for_measured_axis_settle_before_capturing_origin(
         "LIFT_INTERPOLATION_STATE_SETTLING", 2
     )[2].split("if (state->lift_interpolation_state == LIFT_INTERPOLATION_STATE_STOPPED)", 1)[0]
     assert "lift_axes_settled(state, now_ms)" in settling
-    assert settling.index("refresh_lift_feedback") < settling.index("lift_axes_settled")
+    process = lift_c.split("static bool process_lift_interpolation", 1)[1]
+    assert process.index("refresh_lift_feedback") < process.index("lift_axes_settled")
     assert (
         "lift_direction_allowed_by_range(state, setup_direction)" in settling
     )
@@ -3207,7 +3210,7 @@ def test_can3_lift_new_reducer_immediate_neutral_stop_and_range_direction_contra
     tasks_c = read(root, "ecu/os/src/ecu_tasks_cpu0.c")
 
     assert "#define ECU_LIFT_MOTOR_REVS_PER_MM                   (2.0f)" in config_h
-    assert "(ECU_LIFT_MM_TO_COUNTS * 20.0f)" in config_h
+    assert "(ECU_LIFT_MM_TO_COUNTS * ECU_LIFT_INTERPOLATION_SPEED_MM_S)" in config_h
     assert "(ECU_LIFT_MM_TO_COUNTS * 2.0f)" in config_h
     assert "(ECU_LIFT_MM_TO_COUNTS * 4.0f)" in config_h
     assert "(ECU_LIFT_MM_TO_COUNTS * 15.0f)" in config_h
@@ -3283,7 +3286,8 @@ def test_current_documentation_uses_one_lift_contract_and_index(root: pathlib.Pa
 
     assert "20 motor rev/10 mm" in current or "20 rev/10 mm" in current
     assert "262144 count/mm" in current
-    assert "20 mm/s" in current
+    for path in ("AGENTS.md", "doc/README.md", "doc/ECU/遥控操作逻辑说明书.md"):
+        assert "10 mm/s" in read(root, path), path
     assert "12 rev/10 mm" not in current
     assert "normal speed is 5 mm/s" not in current.lower()
     assert "doc/README.md" in read(root, "AGENTS.md")
@@ -3831,7 +3835,6 @@ def test_remote_command_generation_uses_sbus_analog_channels(root: pathlib.Path)
     assert "manager->request.steer_per_mille = input->steer_per_mille" in manager_c
     assert "manager->request.throttle_per_mille = input->throttle_per_mille" in manager_c
     assert "sbus_per_mille_from_ppm" in mapper_c
-    assert "decode_error_limit =" in mapper_c
     assert "credibility_error =" in mapper_c
     assert "safety_discrete_positions_valid" in mapper_c
     assert "motion_control_build_candidate" in arbiter_c
@@ -3952,7 +3955,10 @@ def test_cpu0_preconditions_are_feedback_driven(root: pathlib.Path) -> None:
     assert "out->can1_power_online = true;" not in tasks_c
     assert "out->power_ready = s_runtime.hardware_feedback.power_ready;" in tasks_c
     assert "out->low_voltage_ok = s_runtime.hardware_feedback.low_voltage_ok;" in tasks_c
-    assert "out->can1_power_online = s_runtime.hardware_feedback.can1_power_online;" in tasks_c
+    assert "out->can1_power_online = current_bms_status(input->now_ms) != BMS_STATUS_UNAVAILABLE;" in tasks_c
+    assert "power->can1_online && power->bms_online && power->bms.valid" in tasks_c
+    assert "bms_status_mailbox_publish(&s_runtime.bms_status_mailbox, &status, power->bms_last_rx_ms)" in tasks_c
+    assert "control_snapshot_timestamp_is_fresh(now_ms, received_ms, ECU_POWER_BMS_STATUS_TIMEOUT_MS)" in tasks_c
     assert "hardware_feedback" in monitor_h
     assert "[ECU HW]" in monitor_c
 

@@ -391,100 +391,66 @@ static int32_t lift_level_target_from_feedback(
     return clamp_i32(target, safe_extended, safe_retracted);
 }
 
-static bool read_lift_axis_feedback(const canopen_master_service_t *canopen,
-                                    const ecu_canopen_node_config_t *node,
-                                    uint32_t now_ms,
-                                    int32_t *position_counts,
-                                    int32_t *velocity_units,
-                                    bool *axis_fault,
-                                    uint32_t *emcy_fault_count)
+/* An ISR can timestamp a new TPDO after the CAN3 task sampled now_ms. Use
+ * a signed tick comparison so that new sample is not treated as 49 days old. */
+static bool can3_tpdo0_expired(uint32_t now_ms, uint32_t sample_ms)
 {
-    canopen_node_feedback_t feedback;
-
-    if (axis_fault != 0) {
-        *axis_fault = false;
-    }
-    if (emcy_fault_count != 0) {
-        *emcy_fault_count = 0U;
-    }
-    if (canopen == 0 || node == 0 || position_counts == 0 ||
-        velocity_units == 0 ||
-        axis_fault == 0 ||
-        emcy_fault_count == 0 ||
-        !canopen_master_service_get_node_feedback(canopen, node->node_id, &feedback)) {
-        return false;
-    }
-
-    *emcy_fault_count = feedback.emcy_fault_count;
-
-    /* BC2's statusword is not CiA-402-bit compatible in interpolation mode
-     * (a healthy movable axis can report 0x162F).  The analyzer-proven hard
-     * fault source is the vendor 0x2183 word mapped in TPDO1. */
-    if (feedback.tpdo1_fresh && feedback.fault_latched != 0U) {
-        *axis_fault = true;
-        return false;
-    }
-    if (!feedback.tpdo0_valid || !feedback.feedback_fresh ||
-        (uint32_t)(now_ms - feedback.last_tpdo0_ms) > ECU_CANOPEN_LIFT_FEEDBACK_TIMEOUT_MS) {
-        return false;
-    }
-
-    *position_counts = feedback.actual_position_counts;
-    *velocity_units = feedback.actual_velocity_units;
-    return true;
+    return time_reached(now_ms, sample_ms + ECU_CANOPEN_LIFT_FEEDBACK_TIMEOUT_MS + 1U);
 }
 
+/* Take one coherent snapshot per leg. Missing a seqlock read does not reset
+ * either event counter: the next successful read must not replay old faults.
+ * A transient EMCY remains sticky through its zero reset and a busy TX lane. */
 static bool refresh_lift_feedback(lift_hydraulic_device_state_t *state,
                                   const canopen_master_service_t *canopen,
                                   const ecu_hardware_config_t *config,
                                   uint32_t now_ms)
 {
     uint32_t fresh_mask = 0U;
-    /* Fault evidence is sticky until the complete no-reset SDO clear sequence
-     * succeeds.  A one-cycle EMCY must survive a temporarily busy realtime PDO
-     * lane; otherwise the disable request could be deferred while the next
-     * refresh silently clears the only evidence of the fault. */
     uint32_t fault_mask = state->lift_axis_fault_mask;
+    state->lift_feedback_expired = false;
 
     for (uint32_t leg = 0U; leg < ECU_WHEEL_COUNT; ++leg) {
-        int32_t position_counts = 0;
-        int32_t velocity_units = 0;
-        bool axis_fault = false;
-        uint32_t emcy_fault_count = 0U;
-        const bool feedback_valid = read_lift_axis_feedback(
-            canopen,
-            &config->lift_nodes[leg],
-            now_ms,
-            &position_counts,
-            &velocity_units,
-            &axis_fault,
-            &emcy_fault_count);
+        canopen_node_feedback_t feedback;
+        if (!canopen_master_service_get_node_feedback(
+                canopen, config->lift_nodes[leg].node_id, &feedback)) {
+            continue;
+        }
         const bool new_emcy =
-            emcy_fault_count != state->lift_emcy_fault_count_seen[leg];
-        state->lift_emcy_fault_count_seen[leg] = emcy_fault_count;
+            feedback.emcy_fault_count != state->lift_emcy_fault_count_seen[leg];
+        const bool rebooted =
+            feedback.bootup_count != state->lift_bootup_count_seen[leg];
+        state->lift_emcy_fault_count_seen[leg] = feedback.emcy_fault_count;
+        state->lift_bootup_count_seen[leg] = feedback.bootup_count;
+        if (rebooted) {
+            /* A new TPDO does not restore mode, timing or buffer contents.
+             * An initial boot while idle only invalidates fast preparation. */
+            state->lift_prepared_disabled = false;
+            state->lift_full_setup_required = true;
+        }
 
-        if (new_emcy) {
-            /* A nonzero EMCY can be followed immediately by a zero reset
-             * frame while vendor latch 0x2183 remains zero.  Consume the
-             * monotonic fault counter once so 0x7390 is never missed, then use
-             * the existing synchronous disable and no-reset SDO clear path. */
+        /* A healthy BC2 may report 0x162F. Use event history and the vendor
+         * latch independently: e.g. 0x7390 may abort a move without latching. */
+        if (new_emcy || (feedback.tpdo1_fresh && feedback.fault_latched != 0U) ||
+            (rebooted && state->lift_interpolation_state != LIFT_INTERPOLATION_STATE_STOPPED)) {
             fault_mask |= (1UL << leg);
-        } else if (feedback_valid) {
-            state->lift_actual_position_counts[leg] = position_counts;
-            state->lift_actual_velocity_units[leg] = velocity_units;
+        }
+        if (feedback.tpdo0_valid && can3_tpdo0_expired(now_ms, feedback.last_tpdo0_ms)) {
+            state->lift_feedback_expired = true;
+        } else if (feedback.tpdo0_valid && feedback.feedback_fresh) {
+            state->lift_actual_position_counts[leg] = feedback.actual_position_counts;
+            state->lift_actual_velocity_units[leg] = feedback.actual_velocity_units;
             fresh_mask |= (1UL << leg);
-        } else if (axis_fault) {
-            fault_mask |= (1UL << leg);
         }
     }
 
     state->lift_feedback_fresh_mask = fresh_mask;
     state->lift_axis_fault_mask = fault_mask;
     const bool all_fresh = fresh_mask == ((1UL << ECU_WHEEL_COUNT) - 1UL);
-    if (all_fresh) {
+    if (all_fresh && !state->lift_target_group_feedback_pending) {
         state->lift_feedback_missing_since_ms = 0U;
     }
-    return all_fresh;
+    return all_fresh && fault_mask == 0U;
 }
 
 /* Judge setup readiness without turning sparse TPDO1 traffic into a hard
@@ -505,8 +471,8 @@ static bool servo_setup_feedback_allows_ready(
 {
     canopen_node_feedback_t feedback;
 
-    /* Accept the field-observed healthy 0x162F statusword; only 0x2183 is a
-     * reliable hard-fault gate for this BC/BC2 interpolation setup. */
+    /* This secondary status check complements the event counter sampled
+     * before dispatch. Statusword 0x162F alone does not indicate a fault. */
     if (!canopen_master_service_get_node_feedback(
             canopen, node_id, &feedback)) {
         return true;
@@ -536,8 +502,8 @@ static bool lift_axes_setup_feedback_ready(
  * interpolation-buffer-clear object does not reliably discard stale points
  * while the axis remains Operation Enabled.  The mandatory order is therefore:
  *
- *   shutdown -> mode/time/submode -> clear buffer
- *   -> switch on -> operation enabled -> profile limits
+ *   shutdown -> mode/time/submode -> clear buffer -> profile limits
+ *   -> switch on -> operation enabled
  *
  * 0x0006 is a CiA-402 state transition; it does not reset the drive or its
  * absolute position reference.  Field testing with the CAN analyzer showed
@@ -647,7 +613,7 @@ static bool queue_lift_setup_sdos(lift_hydraulic_device_state_t *state,
         canopen->snapshot.sdo_download_count + expected_writes;
     state->lift_setup_abort_count_baseline =
         canopen->snapshot.sdo_download_abort_count;
-    (void)now_ms;
+    state->lift_setup_deadline_ms = now_ms + ECU_CANOPEN_LIFT_SETUP_TIMEOUT_MS;
     return true;
 }
 
@@ -672,7 +638,8 @@ static bool begin_lift_interpolation_setup(lift_hydraulic_device_state_t *state,
     state->lift_setup_sdo_queued = false;
     state->lift_setup_enable_operation = enable_operation;
     state->lift_prepared_disabled = false;
-    state->lift_full_setup_required = false;
+    /* A disabled-only setup deliberately skips all motion profile limits. */
+    state->lift_full_setup_required = !enable_operation;
     state->lift_transport_recovery_required = false;
     state->lift_enable_settle_until_ms = 0U;
     lift_settle_reset(state);
@@ -760,9 +727,11 @@ static bool lift_setup_completed(lift_hydraulic_device_state_t *state,
     }
 
     if (!state->lift_setup_sdo_queued) {
-        if (!queue_lift_setup_sdos(state, canopen, config, now_ms) &&
-            state->lift_interpolation_state == LIFT_INTERPOLATION_STATE_FAULT) {
-            return false;
+        if (time_reached(now_ms, state->lift_setup_deadline_ms)) {
+            state->lift_interpolation_failure_count++;
+            state->lift_interpolation_state = LIFT_INTERPOLATION_STATE_FAULT;
+        } else {
+            (void)queue_lift_setup_sdos(state, canopen, config, now_ms);
         }
         return false;
     }
@@ -794,10 +763,6 @@ static bool lift_setup_completed(lift_hydraulic_device_state_t *state,
     if (time_reached(now_ms, state->lift_setup_deadline_ms)) {
         state->lift_interpolation_failure_count++;
         state->lift_interpolation_state = LIFT_INTERPOLATION_STATE_FAULT;
-        return false;
-    }
-    if (canopen->snapshot.sdo_download_count <
-            state->lift_setup_expected_download_count) {
         return false;
     }
     return false;
@@ -1220,6 +1185,31 @@ static bool build_lift_interpolation_trigger(
     return true;
 }
 
+/* From the first switch-on group through streaming, the drives may execute
+ * buffered motion. Check these phases before every new submission. */
+static bool lift_output_in_progress(lift_interpolation_state_t phase)
+{
+    return phase != LIFT_INTERPOLATION_STATE_STOPPED &&
+           phase != LIFT_INTERPOLATION_STATE_CONFIGURING &&
+           phase != LIFT_INTERPOLATION_STATE_READY_TO_SWITCH_ON &&
+           phase != LIFT_INTERPOLATION_STATE_STOPPING &&
+           phase != LIFT_INTERPOLATION_STATE_FAULT;
+}
+
+/* Losing the controller does not clear a BC2's RAM or close its brake.
+ * Keep a disable intent across the local reset, even when the failure
+ * occurred on the final SYNC of an otherwise complete stop group. */
+static void invalidate_interrupted_lift(lift_hydraulic_device_state_t *state)
+{
+    if (lift_output_in_progress(state->lift_interpolation_state) ||
+        state->lift_interpolation_state == LIFT_INTERPOLATION_STATE_STOPPING) {
+        state->lift_disable_pending = true;
+        state->lift_restart_requires_neutral = true;
+    }
+    state->lift_full_setup_required = true;
+    state->lift_prepared_disabled = false;
+}
+
 static bool lift_group_completed(lift_hydraulic_device_state_t *state,
                                  canopen_master_service_t *canopen)
 {
@@ -1236,6 +1226,7 @@ static bool lift_group_completed(lift_hydraulic_device_state_t *state,
     if (result != CANOPEN_MASTER_PDO_GROUP_RESULT_COMPLETE) {
         state->lift_interpolation_failure_count++;
         state->lift_transport_recovery_required = true;
+        invalidate_interrupted_lift(state);
         state->lift_interpolation_state = LIFT_INTERPOLATION_STATE_FAULT;
         return false;
     }
@@ -1251,7 +1242,7 @@ static bool queue_lift_interpolation_trigger(
 
 /* Consume a drive-local fault without resetting either the CAN controller or
  * the servo node. All four axes are disabled as one RPDO1+SYNC group; the
- * STOPPING state then rebuilds the interpolation setup from fresh feedback.
+ * next deliberate request rebuilds the interpolation setup from fresh feedback.
  * Keeping this policy in one helper ensures an EMCY observed during preload,
  * alignment, normal streaming or starvation recovery follows the same path. */
 static bool queue_lift_axis_fault_disable(
@@ -1261,6 +1252,8 @@ static bool queue_lift_axis_fault_disable(
 {
     state->lift_prepared_disabled = false;
     state->lift_full_setup_required = true;
+    state->lift_restart_requires_neutral = true;
+    state->lift_at_target_disabled = false;
     const bool accepted = queue_lift_interpolation_trigger(
         state,
         canopen,
@@ -1342,6 +1335,7 @@ static void recover_lift_transport_state(lift_hydraulic_device_state_t *state,
     if (state == 0) {
         return;
     }
+    invalidate_interrupted_lift(state);
 
     if (canopen != 0 &&
         (canopen->snapshot.can_normal ||
@@ -1392,6 +1386,7 @@ static bool submit_lift_target_group(lift_hydraulic_device_state_t *state,
                                               target_positions[leg],
                                               group_sequence)) {
             state->lift_interpolation_reject_count++;
+            invalidate_interrupted_lift(state);
             state->lift_interpolation_state = LIFT_INTERPOLATION_STATE_FAULT;
             return false;
         }
@@ -1409,6 +1404,7 @@ static bool submit_lift_target_group(lift_hydraulic_device_state_t *state,
     if (!canopen_master_service_queue_pdo_batch_with_descriptor(
             canopen, requests, ECU_WHEEL_COUNT, &descriptor)) {
         state->lift_interpolation_failure_count++;
+        invalidate_interrupted_lift(state);
         state->lift_interpolation_state = LIFT_INTERPOLATION_STATE_FAULT;
         return false;
     }
@@ -1438,8 +1434,8 @@ static bool submit_lift_target_group(lift_hydraulic_device_state_t *state,
  * same absolute point and SYNC while preserving the original four TPDO counts
  * baselines. Re-baselining on every retry can chase staggered node responses
  * forever; retrying on every 10 ms task pass can also keep disturbing the
- * drive interpolation buffer. A complete 200 ms absence still invokes normal
- * CAN3 transport recovery.
+ * drive interpolation buffer. A missing axis is not proof of bus-off: stop
+ * the group explicitly instead of resetting a healthy bus and resuming.
  */
 static bool lift_target_group_feedback_barrier(
     lift_hydraulic_device_state_t *state,
@@ -1486,8 +1482,7 @@ static bool lift_target_group_feedback_barrier(
     if ((uint32_t)(now_ms - state->lift_feedback_missing_since_ms) >=
             ECU_CANOPEN_LIFT_FEEDBACK_TIMEOUT_MS) {
         state->lift_post_sync_feedback_timeout_count++;
-        recover_lift_transport_state(state, canopen, now_ms);
-        return true;
+        return queue_lift_axis_fault_disable(state, canopen, config);
     }
 
     if ((uint32_t)(now_ms - state->lift_target_group_submit_ms) <
@@ -1549,30 +1544,8 @@ static bool queue_lift_interpolation_group(lift_hydraulic_device_state_t *state,
                LIFT_INTERPOLATION_STATE_FAULT;
     }
 
-    if (!refresh_lift_feedback(state, canopen, config, now_ms)) {
-        state->lift_interpolation_reject_count++;
-        state->lift_at_target_disabled = false;
-        if (state->lift_axis_fault_mask != 0U) {
-            /* A vendor-latched axis fault pauses the coherent stream and uses
-             * the normal STOPPING -> setup path.  Do not reset the CAN
-             * transport for a drive-local fault: after the disable group the
-             * setup SDOs clear the vendor latch/controlword fault and re-enable
-             * all four axes from newly measured positions. */
-            return queue_lift_axis_fault_disable(state, canopen, config);
-        }
-        if (state->lift_feedback_missing_since_ms == 0U) {
-            state->lift_feedback_missing_since_ms = now_ms;
-        }
-        if ((uint32_t)(now_ms - state->lift_feedback_missing_since_ms) >=
-            ECU_CANOPEN_LIFT_SETUP_TIMEOUT_MS) {
-            state->lift_interpolation_failure_count++;
-            recover_lift_transport_state(state, canopen, now_ms);
-            state->lift_recovery_not_before_ms =
-                now_ms + ECU_LIFT_RECOVERY_BACKOFF_MS;
-        }
-        return true;
-    }
-
+    /* The CAN3 owner already checked this cycle's feedback before the
+     * post-SYNC barrier, including the branch that resends a buffered point. */
     update_lift_position_range_masks(state);
     /* PRELOADING deliberately queues stationary points at each axis's freshly
      * measured position, so its direction is HOLD.  Those points cannot move a
@@ -1653,11 +1626,9 @@ static bool queue_lift_interpolation_group(lift_hydraulic_device_state_t *state,
         const int32_t remaining_counts =
             state->lift_stream_total_distance_counts -
             state->lift_stream_planned_delta_counts;
-        /* A drive's mapped actual-velocity feedback is zero while it consumes
-         * an interpolation buffer on the tested BC2 firmware.  Use the
-         * position watchdog (five seconds without measurable progress) as the
-         * starvation proof; following error is diagnostic only and never gates
-         * a healthy stream. */
+        /* Actual velocity alone cannot prove buffer consumption. Keep the
+         * position watchdog independent from ECU-computed lead; a real
+         * drive alarm already preempted this pass at the CAN3 owner. */
         const bool starvation_candidate =
             remaining_counts > ECU_LIFT_STARVATION_ENDPOINT_GUARD_COUNTS &&
             progress_stalled;
@@ -2073,13 +2044,6 @@ static bool queue_lift_leveling_group(lift_hydraulic_device_state_t *state,
         return state->lift_interpolation_state !=
                LIFT_INTERPOLATION_STATE_FAULT;
     }
-    if (!refresh_lift_feedback(state, canopen, config, now_ms)) {
-        state->lift_interpolation_reject_count++;
-        if (state->lift_axis_fault_mask != 0U) {
-            return queue_lift_axis_fault_disable(state, canopen, config);
-        }
-        return true;
-    }
     update_lift_position_range_masks(state);
     if (state->lift_mechanical_range_invalid_mask != 0U) {
         state->lift_interpolation_failure_count++;
@@ -2203,6 +2167,9 @@ static bool queue_lift_interpolation_trigger(
     canopen_master_pdo_request_t requests[ECU_WHEEL_COUNT];
     uint32_t group_sequence;
 
+    if (controlword == SERVO_DRIVE_CONTROL_DISABLE_VOLTAGE) {
+        state->lift_disable_pending = true;
+    }
     if (!lift_group_completed(state, canopen)) {
         return state->lift_interpolation_state != LIFT_INTERPOLATION_STATE_FAULT;
     }
@@ -2239,6 +2206,7 @@ static bool queue_lift_interpolation_trigger(
 
     state->lift_active_group_sequence = group_sequence;
     state->lift_group_in_flight = true;
+    state->lift_disable_pending = false;
     state->lift_interpolation_state = queued_state;
     return true;
 }
@@ -2298,7 +2266,7 @@ static bool process_lift_interpolation(
     const int32_t command_target_position_counts =
         lift_target_counts_from_mm(target_height_mm);
 
-    if (operator_neutral_requested) {
+    if (operator_neutral_requested && !safe_stop_requested) {
         state->lift_restart_requires_neutral = false;
     }
     if (safe_stop_requested) {
@@ -2309,12 +2277,70 @@ static bool process_lift_interpolation(
         state->lift_full_setup_required = true;
     }
 
+    /* Observe non-latching EMCY before waiting for a group, retrying a point
+     * or raising the trigger bit. A cleared 0x2183 does not acknowledge an
+     * intervening event. This is independent of position lead or leg spread. */
+    if (lift_output_in_progress(state->lift_interpolation_state)) {
+        const bool fresh = refresh_lift_feedback(state, canopen, config, now_ms);
+        if (state->lift_axis_fault_mask != 0U || state->lift_feedback_expired) {
+            return queue_lift_axis_fault_disable(state, canopen, config);
+        }
+        if (desired_direction == LIFT_INTERP_DIRECTION_HOLD ||
+            state->lift_requested_direction != (int8_t)desired_direction ||
+            state->lift_command_target_position_counts != command_target_position_counts) {
+            state->lift_disable_pending = true;
+            state->lift_at_target_disabled = false;
+        }
+        if (!fresh && !state->lift_disable_pending) {
+            /* One torn snapshot only defers this pass. Repeatedly missing
+             * feedback must not leave enabled axes on a stale trajectory. */
+            if (state->lift_feedback_missing_since_ms == 0U) {
+                state->lift_feedback_missing_since_ms = now_ms;
+            }
+            if ((uint32_t)(now_ms - state->lift_feedback_missing_since_ms) >=
+                    ECU_CANOPEN_LIFT_FEEDBACK_TIMEOUT_MS) {
+                return queue_lift_axis_fault_disable(state, canopen, config);
+            }
+            return true;
+        }
+        if (fresh) {
+            update_lift_position_range_masks(state);
+            if (state->lift_mechanical_range_invalid_mask != 0U) {
+                state->lift_range_direction_reject_count++;
+                return queue_lift_axis_fault_disable(state, canopen, config);
+            }
+        }
+    }
+    if (state->lift_disable_pending) {
+        if (state->lift_interpolation_state == LIFT_INTERPOLATION_STATE_FAULT) {
+            if (state->lift_transport_recovery_required) {
+                recover_lift_transport_state(state, canopen, now_ms);
+            } else {
+                recover_lift_control_state(state, now_ms);
+            }
+            if (!canopen->snapshot.can_normal) {
+                return false;
+            }
+        }
+        return queue_lift_interpolation_trigger(
+            state, canopen, config, SERVO_DRIVE_CONTROL_DISABLE_VOLTAGE,
+            LIFT_INTERPOLATION_STATE_STOPPING);
+    }
+
     if (state->lift_interpolation_state ==
             LIFT_INTERPOLATION_STATE_STOPPING) {
         state->lift_requested_direction = (int8_t)desired_direction;
         if (!lift_group_completed(state, canopen)) {
             return state->lift_interpolation_state !=
                    LIFT_INTERPOLATION_STATE_FAULT;
+        }
+        /* Also consume an event received during the final disable group.
+         * Do not silently promote a faulted stop to a prepared fast start. */
+        (void)refresh_lift_feedback(state, canopen, config, now_ms);
+        if (state->lift_axis_fault_mask != 0U) {
+            state->lift_full_setup_required = true;
+            state->lift_restart_requires_neutral =
+                !operator_neutral_requested || safe_stop_requested;
         }
         lift_stream_reset_trajectory(state, now_ms);
         state->lift_progress_initialized = false;
@@ -2347,21 +2373,10 @@ static bool process_lift_interpolation(
             !time_reached(now_ms, state->lift_recovery_not_before_ms)) {
             return true;
         }
-        /* A normal synchronous stop leaves the drive mapping prepared.  Let
-         * the STOPPED state refresh feedback and apply the current range gate
-         * before any fast enable.  The former direct full-SDO restart bypassed
-         * that gate and produced a measured 4.8 s enable/disable loop. */
-        if (state->lift_prepared_disabled) {
-            return true;
-        }
+        /* Recheck authorization, range and feedback in STOPPED. Never start
+         * setup from the same pass that completed a stop. */
         state->lift_at_target_disabled = false;
-        return begin_lift_interpolation_setup(
-            state,
-            canopen,
-            config,
-            desired_direction,
-            high_voltage_feedback_ready,
-            now_ms);
+        return true;
     }
 
     if (state->lift_interpolation_state ==
@@ -2370,22 +2385,6 @@ static bool process_lift_interpolation(
             return state->lift_interpolation_state !=
                    LIFT_INTERPOLATION_STATE_FAULT;
         }
-        if (safe_stop_requested ||
-            desired_direction == LIFT_INTERP_DIRECTION_HOLD) {
-            return queue_lift_interpolation_trigger(
-                state,
-                canopen,
-                config,
-                SERVO_DRIVE_CONTROL_DISABLE_VOLTAGE,
-                LIFT_INTERPOLATION_STATE_STOPPING);
-        }
-        if (!refresh_lift_feedback(state, canopen, config, now_ms)) {
-            if (state->lift_axis_fault_mask != 0U) {
-                return queue_lift_axis_fault_disable(state, canopen, config);
-            }
-            return true;
-        }
-
         /* Re-prime from fresh measured hold points.  No drive disable, NMT
          * reset, SDO reconfiguration or cached nonzero point is replayed. */
         lift_stream_reset_trajectory(state, now_ms);
@@ -2540,12 +2539,18 @@ static bool process_lift_interpolation(
 
     if (state->lift_interpolation_state ==
             LIFT_INTERPOLATION_STATE_READY_TO_SWITCH_ON) {
+        if (state->lift_requested_direction != (int8_t)desired_direction ||
+            state->lift_command_target_position_counts != command_target_position_counts) {
+            state->lift_interpolation_state = LIFT_INTERPOLATION_STATE_STOPPED;
+            return true;
+        }
         if (!refresh_lift_feedback(state, canopen, config, now_ms)) {
             if (state->lift_axis_fault_mask != 0U) {
                 /* READY_TO_SWITCH_ON is still disabled, so no additional
                  * controlword group is required. Force the next retry through
                  * the complete SDO fault-clear/setup path. */
                 state->lift_prepared_disabled = false;
+                state->lift_restart_requires_neutral = true;
                 state->lift_interpolation_failure_count++;
                 state->lift_interpolation_state =
                     LIFT_INTERPOLATION_STATE_FAULT;
@@ -2615,23 +2620,11 @@ static bool process_lift_interpolation(
             LIFT_INTERPOLATION_STATE_SETTLING) {
         const lift_interpolation_direction_t setup_direction =
             (lift_interpolation_direction_t)state->lift_requested_direction;
-        const bool feedback_fresh =
-            refresh_lift_feedback(state, canopen, config, now_ms);
-        if (state->lift_axis_fault_mask != 0U) {
-            return queue_lift_axis_fault_disable(state, canopen, config);
-        }
         if (!time_reached(now_ms, state->lift_enable_settle_until_ms)) {
             return true;
         }
         if (!lift_axes_setup_feedback_ready(canopen, config)) {
             state->lift_interpolation_reject_count++;
-            if (time_reached(now_ms, state->lift_setup_deadline_ms)) {
-                return stop_lift_after_setup_timeout(
-                    state, canopen, config, now_ms);
-            }
-            return true;
-        }
-        if (!feedback_fresh) {
             if (time_reached(now_ms, state->lift_setup_deadline_ms)) {
                 return stop_lift_after_setup_timeout(
                     state, canopen, config, now_ms);
@@ -2648,16 +2641,8 @@ static bool process_lift_interpolation(
          * motion. */
         (void)lift_axes_settled(state, now_ms);
         update_lift_position_range_masks(state);
-        /* The setup direction is latched when the four-axis enable sequence
-         * starts.  Use that coherent request for the post-enable range gate
-         * instead of the latest task snapshot parameter.  Near the 10 mm
-         * boundary, a one-cycle neutral/opposite snapshot previously made a
-         * healthy synchronous enable group immediately disable and restart,
-         * even though the operator's confirmed request and all node feedback
-         * remained valid.  A real neutral request is handled by the stop branch
-         * above; a real direction change is handled by the command-change
-         * branch after setup completes.
-         */
+        /* Neutral and reversal already requested a stop before dispatch.
+         * Validate the latched direction against the settled positions. */
         if (state->lift_mechanical_range_invalid_mask != 0U ||
             !lift_direction_allowed_by_range(state, setup_direction)) {
             state->lift_range_direction_reject_count++;
@@ -2695,6 +2680,9 @@ static bool process_lift_interpolation(
             return state->lift_interpolation_state !=
                    LIFT_INTERPOLATION_STATE_FAULT;
         }
+        if (state->lift_restart_requires_neutral) {
+            return true;
+        }
         const bool feedback_fresh =
             refresh_lift_feedback(state, canopen, config, now_ms);
         if (state->lift_axis_fault_mask != 0U) {
@@ -2705,6 +2693,7 @@ static bool process_lift_interpolation(
             /* The sticky fault can only be cleared by the complete SDO setup.
              * Sending STOPPED back through generic FAULT recovery would retain
              * the same mask and create a STOPPED<->FAULT loop forever. */
+            state->lift_command_target_position_counts = command_target_position_counts;
             return begin_lift_interpolation_setup(
                 state,
                 canopen,
@@ -2735,9 +2724,6 @@ static bool process_lift_interpolation(
             }
             return true;
         }
-        if (state->lift_restart_requires_neutral) {
-            return true;
-        }
         if (!lift_direction_allowed_by_range(state, requested_direction)) {
             state->lift_range_direction_reject_count++;
             return true;
@@ -2764,27 +2750,9 @@ static bool process_lift_interpolation(
             state, canopen, config, requested_direction, true, now_ms);
     }
 
-    if (state->lift_requested_direction != (int8_t)requested_direction ||
-        state->lift_command_target_position_counts !=
-            command_target_position_counts) {
-        state->lift_requested_direction = (int8_t)requested_direction;
-        state->lift_command_target_position_counts =
-            command_target_position_counts;
-        if (!lift_group_completed(state, canopen)) {
-            return state->lift_interpolation_state !=
-                   LIFT_INTERPOLATION_STATE_FAULT;
-        }
-        return queue_lift_interpolation_trigger(
-            state,
-            canopen,
-            config,
-            SERVO_DRIVE_CONTROL_DISABLE_VOLTAGE,
-            LIFT_INTERPOLATION_STATE_STOPPING);
-    }
-
     if (state->lift_interpolation_state ==
             LIFT_INTERPOLATION_STATE_PRELOADING) {
-        if (state->lift_group_in_flight) {
+        if (state->lift_group_in_flight || state->lift_preload_group_pending) {
             if (!lift_group_completed(state, canopen)) {
                 return state->lift_interpolation_state !=
                        LIFT_INTERPOLATION_STATE_FAULT;
@@ -2852,7 +2820,11 @@ static bool process_lift_interpolation(
                     LIFT_INTERPOLATION_STATE_TRIGGERING)) {
                 return false;
             }
-            state->lift_active_direction = (int8_t)requested_direction;
+            /* A busy FIFO returns success-with-deferral. Only a submitted
+             * group owns an edge; otherwise retry 0x003F next CAN3 cycle. */
+            if (state->lift_group_in_flight) {
+                state->lift_active_direction = (int8_t)requested_direction;
+            }
             return true;
         }
         if (state->lift_start_with_leveling) {
@@ -3154,9 +3126,8 @@ static bool read_hydraulic_pump_feedback(lift_hydraulic_device_state_t *state,
     state->pump_feedback_valid = false;
     if (!canopen_master_service_get_node_feedback(
             canopen, config->hydraulic_pump_node.node_id, &feedback) ||
-        !feedback.tpdo0_valid ||
-        (uint32_t)(now_ms - feedback.last_tpdo0_ms) >
-            ECU_CANOPEN_LIFT_FEEDBACK_TIMEOUT_MS) {
+        !feedback.tpdo0_valid || !feedback.feedback_fresh ||
+        can3_tpdo0_expired(now_ms, feedback.last_tpdo0_ms)) {
         state->pump_feedback_reject_count++;
         return false;
     }
@@ -3399,13 +3370,12 @@ ecu_device_apply_result_t lift_hydraulic_device_apply(lift_hydraulic_device_stat
         return ECU_DEVICE_APPLY_INVALID_ARGUMENT;
     }
     if (!canopen->snapshot.initialized) {
+        invalidate_interrupted_lift(state);
         close_hydraulic_valves(state, config);
         state->pump_feedback_valid = false;
         state->pump_speed_ready_samples = 0U;
         state->pump_pressure_ready = false;
         state->pump_state = HYDRAULIC_PUMP_STATE_STOPPED;
-        state->lift_prepared_disabled = false;
-        state->lift_full_setup_required = true;
         state->lift_interpolation_state = LIFT_INTERPOLATION_STATE_FAULT;
         lift_stream_reset_trajectory(state, now_ms);
         state->lift_active_direction =
@@ -3428,7 +3398,12 @@ ecu_device_apply_result_t lift_hydraulic_device_apply(lift_hydraulic_device_stat
     bool ok = true;
     lift_interpolation_direction_t lift_direction =
         lift_direction_from_height_rate(command->height_rate_mm_s);
-    if (!command->high_voltage_feedback_ready) {
+    /* Closed contactors alone are not a request to release lift brakes.
+     * Recheck the key here even when CAN3 is consuming a safety fallback. */
+    const bool power_authorized = command->source == COMMAND_SOURCE_REMOTE &&
+        command->high_voltage_enable && !command->high_voltage_disable_request &&
+        command->high_voltage_feedback_ready;
+    if (!power_authorized) {
         lift_direction = LIFT_INTERP_DIRECTION_HOLD;
     }
     if (can3_actuator_command_changed(state, command)) {
@@ -3444,16 +3419,12 @@ ecu_device_apply_result_t lift_hydraulic_device_apply(lift_hydraulic_device_stat
      * rate is diagnostic/control intent, while hydraulic_valve_mask has already
      * passed the track presteer gate and the relay-pair interlock policy.
      */
-    uint32_t requested_valve_mask = command->hydraulic_valve_mask;
+    uint32_t requested_valve_mask = power_authorized ? command->hydraulic_valve_mask : 0U;
     uint32_t interlocked_valve_mask = 0U;
     uint32_t valve_mask = sanitize_hydraulic_valve_mask(config,
                                                         requested_valve_mask,
                                                         &interlocked_valve_mask);
-    const bool pump_request =
-        command->hydraulic_enable &&
-        command->high_voltage_enable &&
-        !command->high_voltage_disable_request &&
-        command->high_voltage_feedback_ready;
+    const bool pump_request = command->hydraulic_enable && power_authorized;
     /* Valve 3/4 track-width motion uses the configured maximum pump operating
      * point. Front/rear suspension valves keep ECU_HYDRAULIC_PUMP_WORK_RPM.
      * Select from the interlocked mask so a rejected/conflicting raw request
@@ -3492,7 +3463,7 @@ ecu_device_apply_result_t lift_hydraulic_device_apply(lift_hydraulic_device_stat
                                     config,
                                     lift_direction,
                                     command->target_height_mm,
-                                    command->lift_request,
+                                    power_authorized ? command->lift_request : VEHICLE_LIFT_REQUEST_SAFE_STOP,
                                     command->high_voltage_feedback_ready,
                                     now_ms) && ok;
     state->apply_count++;

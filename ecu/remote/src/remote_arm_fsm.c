@@ -1,3 +1,4 @@
+#include "ecu_config.h"
 #include "ecu_time.h"
 #include "remote_arm_fsm.h"
 
@@ -7,6 +8,10 @@ static bool neutral_entry_only(const remote_input_snapshot_t *input, const remot
            preconditions->link_online &&
            !preconditions->estop_latched &&
            !preconditions->a_class_fault &&
+#if ECU_BUILD_PROFILE_WHOLE_VEHICLE_MOTION
+           preconditions->standstill_permitted &&
+           input->throttle_per_mille == 0 &&
+#endif
            input->gear == REMOTE_POS_CENTER &&
            input->throttle == REMOTE_POS_LOW &&
            input->steering == REMOTE_POS_CENTER;
@@ -42,10 +47,12 @@ void remote_arm_fsm_update(remote_arm_fsm_t *fsm,
     if (!neutral_entry_only(input, preconditions)) {
         fsm->state = REMOTE_ARM_WAIT_NEUTRAL;
         fsm->neutral_since_ms = input->now_ms;
-        fsm->diagnostic = DIAG_REJECT_THROTTLE_NOT_LOW;
+        fsm->diagnostic = !preconditions->standstill_permitted ?
+                              DIAG_REJECT_NOT_PARKED : DIAG_REJECT_THROTTLE_NOT_LOW;
         return;
     }
-    if (ecu_time_elapsed(input->now_ms, fsm->neutral_since_ms, neutral_qualify_ms)) {
+    if (!input->sbus_sample_repeated &&
+        ecu_time_elapsed(input->now_ms, fsm->neutral_since_ms, neutral_qualify_ms)) {
         fsm->state = REMOTE_ARM_READY;
         fsm->diagnostic = DIAG_OK;
     } else {

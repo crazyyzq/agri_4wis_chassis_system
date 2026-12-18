@@ -122,6 +122,9 @@ Canonical mapping record: `doc/CANOPEN_PDO_MAPPING_RECORD_V1.md`.
 - TPDO1 type-10 readback does not prove reduced bandwidth; the installed drives
   may still transmit it on every SYNC. Use analyzer evidence.
 - TPDO2/TPDO3 remain zero-mapped.
+- SDK 1.11: keep the SDO response hardware slot fixed across client binds.
+  CANopenNode still filters the exact node in software. Removing an interior
+  HPM filter can silently evict EMCY while TPDO and SDO keep working.
 - Runtime firmware must not remap PDOs or save drive flash. Offline mapping uses
   `tools/canopen_pdo_config/configure_all_nodes.py` with the ECU disconnected.
 - SDO is for configuration/readback/diagnosis, not high-rate motion.
@@ -191,7 +194,7 @@ CAN1 10 ms, CAN3 2 ms, IO 10 ms, diagnostics 100 ms
 
 Ground-clearance lift is electric Node9–12 motion; it does not start Node13.
 
-- Normal trajectory: 20 mm/s, 8 mm/s^2, three stationary preload points, then
+- Normal trajectory: 10 mm/s, 8 mm/s^2, three stationary preload points, then
   one RPDO2 target per axis plus one SYNC every 20 ms. Each target is linearly
   interpolated from that axis's fresh measured origin to the same endpoint, so
   an uneven starting height never causes a step or a hidden alignment phase.
@@ -200,8 +203,8 @@ Ground-clearance lift is electric Node9–12 motion; it does not start Node13.
 - A healthy Operation-Enabled group that consumes its interpolation buffers is
   re-primed without axis disable or node reset: clear the bit-4 trigger edge,
   preload three fresh measured hold points, retrigger synchronously and resume
-  from each axis's measured origin. Final arrival/neutral disable still
-  requires position/spread <=3 mm and zero speed.
+  from each axis's measured origin. Only normal endpoint completion requires
+  position/spread <=3 mm and zero speed, never neutral or safety stops.
 - In HOME-center idle, drives may be configured while disabled. Switch-on and
   operation-enable use separate four-axis RPDO1 groups plus SYNC, avoiding
   sequential brake release.
@@ -219,9 +222,12 @@ Ground-clearance lift is electric Node9–12 motion; it does not start Node13.
   only retraction is allowed. Normal bidirectional control returns once all legs
   are inside 10–490 mm. Mixed low/high violations or mechanically implausible
   feedback block ordinary common-direction motion and expose diagnostic masks.
-- Healthy BC/BC2 interpolation may report statusword `0x162F`. For this flow,
-  mapped vendor latch `0x2183` is the hard drive-fault source; clear the received
-  latch value without node reset.
+- Healthy BC/BC2 interpolation may report statusword `0x162F`. During lift,
+  check both vendor latch `0x2183` and the nonzero EMCY counter before any
+  point/trigger/retry. A `0x7390` event can abort the move without latching;
+  a subsequent zero EMCY is not permission to resume. Disable the entire group
+  and require actual CH2 neutral followed by a new request. Never retune the
+  servo, increase the error window or overwrite a home offset as recovery.
 - Node13 pump is reverse-only: suspension uses 1500 rpm, track-width uses
   2400 rpm, valves wait for fresh reverse-speed feedback above the configured
   pressure-build threshold. Pump RPDO is command-on-change, not periodic.
@@ -234,6 +240,9 @@ Ground-clearance lift is electric Node9–12 motion; it does not start Node13.
   CPU1 resolution belongs in the arbiter.
 - Estop latches on any CH13 endpoint transition and clears only through the
   defined intentional center hold.
+- In drive mode, debounced P always withdraws traction, even at high throttle.
+  A rejected direction change withdraws traction too. Require a fresh physical
+  P before selecting D/R again, with confirmed zero speed and zero throttle.
 - Current channel roles and HOME/R1/R2/B1 behavior are maintained in
   `doc/ECU/遥控操作逻辑说明书.md`; do not duplicate thresholds in FSM source.
 - CAN1 BMS/power traffic uses extended frames. High-voltage enable requires

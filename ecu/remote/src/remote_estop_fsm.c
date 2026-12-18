@@ -8,7 +8,6 @@ static ecu_estop_source_t detect_estop_source(const remote_input_snapshot_t *inp
 {
     if (input->sbus_timeout) return ECU_ESTOP_SOURCE_SBUS_TIMEOUT;
     if (input->sbus_failsafe) return ECU_ESTOP_SOURCE_SBUS_FAILSAFE;
-    if (input->decode_error_limit) return ECU_ESTOP_SOURCE_DECODE_ERRORS;
     if (input->credibility_error) return ECU_ESTOP_SOURCE_CREDIBILITY;
     return ECU_ESTOP_SOURCE_NONE;
 }
@@ -47,8 +46,7 @@ static bool estop_reset_preconditions_met(const remote_estop_fsm_t *fsm,
            ecu_time_elapsed(input->now_ms,
                             fsm->center_hold_since_ms,
                             REMOTE_ESTOP_CENTER_HOLD_MS) &&
-           preconditions->zero_speed &&
-           preconditions->brake_applied &&
+           preconditions->standstill_permitted &&
            !preconditions->a_class_fault;
 }
 
@@ -113,7 +111,9 @@ void remote_estop_fsm_update(remote_estop_fsm_t *fsm,
     }
     switch (fsm->state) {
     case REMOTE_ESTOP_LATCHED:
-        if (estop_reset_preconditions_met(fsm, input, preconditions)) {
+        /* A cached center position can keep the latch, never release it. */
+        if (!input->sbus_sample_repeated &&
+            estop_reset_preconditions_met(fsm, input, preconditions)) {
             fsm->state = REMOTE_ESTOP_RESET_REQUESTED;
         }
         break;
@@ -125,13 +125,13 @@ void remote_estop_fsm_update(remote_estop_fsm_t *fsm,
         }
         break;
     case REMOTE_ESTOP_CLEAR_WAIT_NORMAL:
-        if (estop_reset_preconditions_met(fsm, input, preconditions)) {
+        if (!estop_reset_preconditions_met(fsm, input, preconditions)) {
+            fsm->state = REMOTE_ESTOP_LATCHED;
+        } else if (!input->sbus_sample_repeated) {
             fsm->state = REMOTE_ESTOP_CLEAR;
             fsm->estop_source = ECU_ESTOP_SOURCE_NONE;
             fsm->center_hold_active = false;
             fsm->diagnostic = DIAG_OK;
-        } else {
-            fsm->state = REMOTE_ESTOP_LATCHED;
         }
         break;
     case REMOTE_ESTOP_CLEAR:

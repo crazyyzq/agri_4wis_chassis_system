@@ -25,6 +25,27 @@ typedef struct {
     vehicle_safety_snapshot_t value[2];
 } safety_snapshot_mailbox_t;
 
+/* Only CAN1 owns the full power device. Share the contactor report with
+ * remote and vehicle together with its original reception time. */
+typedef enum {
+    BMS_STATUS_UNAVAILABLE = 0,
+    BMS_CONTACTORS_NOT_READY,
+    BMS_CONTACTORS_CLOSED
+} bms_contactor_status_t;
+
+typedef struct {
+    volatile uint32_t publish_sequence;
+    uint32_t timestamp_ms[2];
+    bms_contactor_status_t value[2];
+} bms_status_mailbox_t;
+
+void bms_status_mailbox_publish(bms_status_mailbox_t *mailbox,
+                                const bms_contactor_status_t *status,
+                                uint32_t received_ms);
+bool bms_status_mailbox_read(const bms_status_mailbox_t *mailbox,
+                             bms_contactor_status_t *status,
+                             uint32_t *received_ms);
+
 void remote_request_mailbox_publish(remote_request_mailbox_t *mailbox,
                                     const remote_control_request_t *request,
                                     uint32_t now_ms);

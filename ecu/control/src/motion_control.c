@@ -1,5 +1,7 @@
 #include "motion_control.h"
 
+#include <math.h>
+
 #include "ecu_config.h"
 #include "four_wheel_kinematics.h"
 
@@ -35,6 +37,29 @@ static void apply_kinematics_output(const four_wheel_kinematics_output_t *input,
     for (uint32_t wheel = 0U; wheel < ECU_WHEEL_COUNT; ++wheel) {
         out->target_steer_deg[wheel] = input->target_steer_deg[wheel];
         out->target_wheel_speed_mps[wheel] = input->target_wheel_speed_mps[wheel];
+    }
+}
+
+/* Kinematics takes center speed. For wheel-referenced throttle, preserve
+ * the turn radius by scaling the whole group, including the reported center
+ * speed. Scale at every throttle setting: clipping only at the motor limit
+ * would leave a dead range when backing off full throttle in a tight turn. */
+static void scale_to_fastest_wheel(vehicle_actuator_command_t *out)
+{
+    float requested = fabsf(out->target_speed_mps);
+    float fastest = requested;
+    for (uint32_t wheel = 0U; wheel < ECU_WHEEL_COUNT; ++wheel) {
+        float speed = fabsf(out->target_wheel_speed_mps[wheel]);
+        if (speed > fastest) {
+            fastest = speed;
+        }
+    }
+    if (fastest > requested) {
+        float scale = requested / fastest;
+        out->target_speed_mps *= scale;
+        for (uint32_t wheel = 0U; wheel < ECU_WHEEL_COUNT; ++wheel) {
+            out->target_wheel_speed_mps[wheel] *= scale;
+        }
     }
 }
 
@@ -99,10 +124,6 @@ void motion_control_build_candidate(ecu_motion_mode_t mode,
         return;
     }
     out->motion_mode = mode;
-    out->ackermann_linked = mode == ECU_MOTION_MODE_POSITIVE_ACKERMANN ||
-                            mode == ECU_MOTION_MODE_REVERSE_ACKERMANN;
-    out->steering_wheelbase_mm = limits->wheelbase_mm;
-    out->steering_track_width_mm = limits->track_width_mm;
     float limited_speed_mps = clampf(speed_mps, limits->max_speed_mps);
     float steer_deg = clampf(steer_input_deg, limits->max_steer_deg);
 
@@ -126,5 +147,8 @@ void motion_control_build_candidate(ecu_motion_mode_t mode,
     default:
         build_positive_ackermann_targets(limited_speed_mps, steer_deg, limits, out);
         break;
+    }
+    if (limits->speed_at_fastest_wheel) {
+        scale_to_fastest_wheel(out);
     }
 }

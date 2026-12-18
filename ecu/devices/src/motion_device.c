@@ -143,11 +143,12 @@ static bool can2_feedback_operation_enabled(
         return false;
     }
     if (node_id == ECU_CANOPEN_STEER_RR_NODE_ID &&
+        ECU_BUILD_PROFILE_STEER4_REMOTE_90 &&
         ECU_CANOPEN_NODE8_TPDO1_ACCEPTANCE_WORKAROUND != 0U &&
         feedback->tpdo1_rx_count == 0U) {
         return true;
     }
-    return feedback->tpdo1_fresh &&
+    return (feedback->tpdo1_fresh || feedback->statusword_from_sdo) &&
            (feedback->statusword & CIA402_STATUS_STATE_MASK) ==
                CIA402_STATUS_OPERATION_ENABLED;
 }
@@ -355,8 +356,12 @@ bool steer_commissioning_build_targets(
 
 static int32_t abs_i32_delta(int32_t a, int32_t b)
 {
-    int32_t delta = a - b;
-    return delta < 0 ? -delta : delta;
+    /* A corrupt TPDO must never wrap into the in-position tolerance. */
+    int64_t delta = (int64_t)a - (int64_t)b;
+    if (delta < 0) {
+        delta = -delta;
+    }
+    return delta > INT32_MAX ? INT32_MAX : (int32_t)delta;
 }
 
 static bool i32_changed_beyond_deadband(int32_t previous,
@@ -399,58 +404,52 @@ static bool command_requests_drive_motion(const vehicle_actuator_command_t *comm
     return false;
 }
 
-static bool steering_feedback_is_at_targets(
-    motion_device_state_t *state,
-    const canopen_master_service_t *canopen,
-    const ecu_hardware_config_t *config,
-    const int32_t target_counts[ECU_WHEEL_COUNT],
-    int32_t tolerance_counts,
-    uint8_t *missing_axis_mask)
+typedef struct {
+    uint8_t drive_missing;
+    uint8_t track_missing;
+    bool track_dwell_confirmed;
+} presteer_feedback_t;
+
+/* Use one TPDO snapshot per wheel for both endpoint tolerances. The valve
+ * dwell is proved by receiver timestamps, not repeated reads of one sample. */
+static presteer_feedback_t measure_presteer(motion_device_state_t *state,
+                                            const canopen_master_service_t *canopen,
+                                            const ecu_hardware_config_t *config,
+                                            const int32_t target_counts[ECU_WHEEL_COUNT])
 {
-    uint8_t missing_mask = 0U;
-
-    if (state == NULL || canopen == NULL || config == NULL ||
-        target_counts == NULL) {
-        if (missing_axis_mask != NULL) {
-            *missing_axis_mask = ECU_CANOPEN_PRESTEER_REQUIRED_AXIS_MASK;
-        }
-        return false;
-    }
-
+    uint32_t since_ms = state->track_assist_steer_ready_since_ms;
+    presteer_feedback_t result = { .track_dwell_confirmed = since_ms != 0U };
     for (uint32_t wheel = 0U; wheel < ECU_WHEEL_COUNT; ++wheel) {
-        uint8_t axis_bit = (uint8_t)(1U << wheel);
-        uint8_t node_id = config->steer_nodes[wheel].node_id;
+        uint8_t bit = (uint8_t)(1U << wheel);
+        if ((ECU_CANOPEN_PRESTEER_REQUIRED_AXIS_MASK & bit) == 0U) {
+            continue;
+        }
         canopen_node_feedback_t feedback;
-
-        if ((ECU_CANOPEN_PRESTEER_REQUIRED_AXIS_MASK & axis_bit) == 0U) {
+        uint8_t node = config->steer_nodes[wheel].node_id;
+        bool valid = canopen_master_service_get_node_feedback(canopen, node, &feedback) &&
+                     feedback.feedback_fresh && feedback.fault_latched == 0U &&
+                     (int32_t)(feedback.last_tpdo0_ms - state->presteer_feedback_after_ms) > 0;
+        if (!valid) {
+            result.drive_missing |= bit;
+            result.track_missing |= bit;
+            result.track_dwell_confirmed = false;
             continue;
         }
-
-        bool feedback_ready =
-            canopen_master_service_get_node_feedback(canopen,
-                                                     node_id,
-                                                     &feedback) &&
-            feedback.feedback_fresh &&
-            feedback.fault_latched == 0U;
-        if (!feedback_ready) {
-            missing_mask |= axis_bit;
-            continue;
-        }
-
         state->steer_last_position_valid[wheel] = true;
-        state->steer_last_position_counts[wheel] =
-            feedback.actual_position_counts;
-        if (abs_i32_delta(feedback.actual_position_counts,
-                          target_counts[wheel]) >
-            tolerance_counts) {
-            missing_mask |= axis_bit;
+        state->steer_last_position_counts[wheel] = feedback.actual_position_counts;
+        int32_t error = abs_i32_delta(feedback.actual_position_counts, target_counts[wheel]);
+        if (error > ECU_CANOPEN_PRESTEER_POSITION_TOLERANCE_COUNTS) {
+            result.drive_missing |= bit;
+        }
+        if (error > ECU_TRACK_ASSIST_STEER_APPROX_TOLERANCE_COUNTS) {
+            result.track_missing |= bit;
+        }
+        if ((int32_t)(feedback.last_tpdo0_ms - since_ms) <
+            (int32_t)ECU_TRACK_ASSIST_STEER_READY_STABLE_MS) {
+            result.track_dwell_confirmed = false;
         }
     }
-
-    if (missing_axis_mask != NULL) {
-        *missing_axis_mask = missing_mask;
-    }
-    return missing_mask == 0U;
+    return result;
 }
 
 static bool presteer_gate_allows_drive(
@@ -467,10 +466,8 @@ static bool presteer_gate_allows_drive(
     bool drive_motion_requested = command_requests_drive_motion(command);
     bool track_assist_requested =
         command != NULL && command->track_assist_requested;
-    bool presteer_check_needed =
-        requires_presteer &&
-        ((drive_allowed_by_safety && drive_motion_requested) ||
-         track_assist_requested);
+    bool presteer_check_needed = drive_allowed_by_safety && requires_presteer &&
+                                 (drive_motion_requested || track_assist_requested);
 
     if (state == NULL || !presteer_check_needed) {
         if (state != NULL) {
@@ -488,45 +485,30 @@ static bool presteer_gate_allows_drive(
         return true;
     }
 
-    state->presteer_mode = command->motion_mode;
-    uint8_t missing_mask = 0U;
-    bool target_reached = steering_feedback_is_at_targets(state,
-                                                          canopen,
-                                                          config,
-                                                          steer_target_counts,
-                                                          ECU_CANOPEN_PRESTEER_POSITION_TOLERANCE_COUNTS,
-                                                          &missing_mask);
-    uint8_t track_assist_missing_mask = 0U;
-    bool track_assist_ready_raw =
-        track_assist_requested &&
-        steering_feedback_is_at_targets(state,
-                                        canopen,
-                                        config,
-                                        steer_target_counts,
-                                        ECU_TRACK_ASSIST_STEER_APPROX_TOLERANCE_COUNTS,
-                                        &track_assist_missing_mask);
-    if (track_assist_requested) {
-        /* CAN3 valve gating is task-decoupled from CAN2 steering.  Record the
-         * time at which CAN2 evaluated the current track-width steering target
-         * so the CAN3 task can reject a stale "ready" bit left over from a
-         * previous track-width session.
-         */
-        state->track_assist_steer_ready_eval_ms = now_ms;
-    }
-    state->track_assist_missing_axis_mask = track_assist_missing_mask;
-    if (!track_assist_ready_raw) {
-        state->track_assist_steer_approximately_ready = false;
+    /* Never reuse a pre-transition TPDO, even if a previous command once
+     * requested the same posture. A current ramp point is not an endpoint. */
+    if ((!state->presteer_drive_hold_active && !state->presteer_target_reached) ||
+        state->presteer_mode != command->motion_mode ||
+        state->last_motion_command.track_assist_requested != track_assist_requested) {
+        state->presteer_feedback_after_ms = now_ms;
         state->track_assist_steer_ready_since_ms = 0U;
-    } else {
-        if (state->track_assist_steer_ready_since_ms == 0U) {
-            state->track_assist_steer_ready_since_ms = now_ms;
-        }
-        state->track_assist_steer_approximately_ready =
-            (uint32_t)(now_ms - state->track_assist_steer_ready_since_ms) >=
-            ECU_TRACK_ASSIST_STEER_READY_STABLE_MS;
     }
+    state->presteer_mode = command->motion_mode;
+    presteer_feedback_t feedback = measure_presteer(state, canopen, config, steer_target_counts);
+    bool target_reached = feedback.drive_missing == 0U;
     state->presteer_target_reached = target_reached;
-    state->presteer_missing_axis_mask = missing_mask;
+    state->presteer_missing_axis_mask = feedback.drive_missing;
+
+    /* CAN3 also checks that the evaluation belongs to its own valve session. */
+    state->track_assist_steer_ready_eval_ms = track_assist_requested ? now_ms : 0U;
+    state->track_assist_missing_axis_mask = track_assist_requested ? feedback.track_missing : 0U;
+    bool sideways = track_assist_requested && feedback.track_missing == 0U;
+    if (!sideways) {
+        state->track_assist_steer_ready_since_ms = 0U;
+    } else if (state->track_assist_steer_ready_since_ms == 0U) {
+        state->track_assist_steer_ready_since_ms = now_ms;
+    }
+    state->track_assist_steer_approximately_ready = sideways && feedback.track_dwell_confirmed;
 
     if (target_reached) {
         state->presteer_drive_hold_active = false;
@@ -900,7 +882,7 @@ static bool send_steer_command(canopen_master_service_t *canopen,
                                motion_device_state_t *state,
                                uint32_t wheel,
                                float steer_deg,
-                               float steer_scale,
+                               int32_t position_counts,
                                uint32_t now_ms)
 {
     if (steer_limit_blocks_target(canopen, node, state, wheel, steer_deg, now_ms)) {
@@ -910,7 +892,6 @@ static bool send_steer_command(canopen_master_service_t *canopen,
                                                      SERVO_DRIVE_CONTROL_QUICK_STOP);
     }
 
-    int32_t position_counts = scaled_float_to_i32(steer_deg, steer_scale);
     bool ok = cache_latest_steer_target(state, wheel, position_counts);
     if (ok) {
         ok = prepare_steer_axis_once(canopen, node, state, wheel);
@@ -1191,6 +1172,7 @@ static bool motion_device_update_steer_safety_gate(
     state->steer_inhibit_reason = reason;
 
     if (!allowed) {
+        state->steer_endpoint.pending_mask = 0U;
         if (commissioning_policy_allows_steer4_remote() &&
             (state->steer_commission_state == STEER_REMOTE_COMMISSION_ACTIVE ||
              state->steer_commission_state == STEER_REMOTE_COMMISSION_CENTERING ||
@@ -1239,9 +1221,6 @@ static bool command_changed(const motion_device_state_t *state,
     }
 
     if (state->last_motion_command.source != command->source ||
-        state->last_motion_command.ackermann_linked != command->ackermann_linked ||
-        state->last_motion_command.steering_wheelbase_mm != command->steering_wheelbase_mm ||
-        state->last_motion_command.steering_track_width_mm != command->steering_track_width_mm ||
         state->last_motion_command.motion_mode != command->motion_mode ||
         state->last_motion_command.active_gear != command->active_gear ||
         state->last_motion_command.target_speed_mps != command->target_speed_mps ||
@@ -1435,6 +1414,10 @@ static bool cache_latest_drive_velocity(motion_device_state_t *state,
         return false;
     }
 
+    /* The controller already scales the four targets together. Enforce
+     * the signed motor limit once more at the integer RPDO boundary. */
+    velocity_units = clamp_i32(velocity_units, -ECU_DRIVE_MAX_VELOCITY_UNITS,
+                               ECU_DRIVE_MAX_VELOCITY_UNITS);
     if (velocity_units > -ECU_CANOPEN_DRIVE_COMMAND_ZERO_DEADBAND_UNITS &&
         velocity_units < ECU_CANOPEN_DRIVE_COMMAND_ZERO_DEADBAND_UNITS) {
         velocity_units = 0;
@@ -1581,7 +1564,6 @@ static bool all_steer_axes_realtime_ready(motion_device_state_t *state,
 }
 
 static bool build_steer_group_targets(motion_device_state_t *state,
-                                      const ecu_hardware_config_t *config,
                                       uint32_t elapsed_ms,
                                       int32_t out_targets[ECU_WHEEL_COUNT])
 {
@@ -1623,24 +1605,10 @@ static bool build_steer_group_targets(motion_device_state_t *state,
         current_targets[wheel] = state->steer_commanded_target_counts[wheel];
     }
 
-    state->steer_ackermann_linked = false;
     if (fixed_posture_path) {
         memcpy(out_targets, requested_targets, sizeof(requested_targets));
         state->steer_group_commanded_speed_counts_per_sec = 0;
         state->steer_follow_band = MOTION_STEER_FOLLOW_BAND_HOLD;
-    } else if (state->last_motion_command_valid &&
-               state->last_motion_command.ackermann_linked &&
-               !state->last_motion_command.steer_zero_calibration_domain_active &&
-               !state->last_motion_command.track_assist_requested) {
-        if (!motion_setpoint_shape_ackermann(current_targets, requested_targets,
-                state->steer_commanded_velocity_counts_per_sec,
-                state->last_motion_command.steering_wheelbase_mm,
-                state->last_motion_command.steering_track_width_mm,
-                config->steer_deg_to_counts, elapsed_ms, out_targets, shaped_velocity,
-                &state->steer_group_commanded_speed_counts_per_sec,
-                &state->steer_follow_band, &state->steer_ackermann_linked)) {
-            return false;
-        }
     } else if (!motion_setpoint_shape_steering_group(
                    current_targets,
                    requested_targets,
@@ -3234,6 +3202,22 @@ static bool build_drive_group_targets(motion_device_state_t *state,
         }
     }
 
+    /* Do not finish accelerating towards an old throttle during a receiver
+     * gap. Reductions (including a zero request) still use normal shaping.
+     * A reversal must pass through zero and wait for fresh operator input. */
+    if (state->last_motion_command.inhibit_traction_increase) {
+        for (uint32_t wheel = 0U; wheel < ECU_WHEEL_COUNT; ++wheel) {
+            int32_t last = current_velocity_units[wheel];
+            requested_velocity_units[wheel] = clamp_i32(requested_velocity_units[wheel],
+                                                         last < 0 ? last : 0,
+                                                         last > 0 ? last : 0);
+            int16_t current = current_current_10ma[wheel];
+            requested_current_10ma[wheel] = (int16_t)clamp_i32(requested_current_10ma[wheel],
+                                                               current < 0 ? current : 0,
+                                                               current > 0 ? current : 0);
+        }
+    }
+
     int32_t shaped_velocity_units[ECU_WHEEL_COUNT] = {0};
     int16_t shaped_current_10ma[ECU_WHEEL_COUNT] = {0};
     if (group_kind == MOTION_DRIVE_COMMAND_VELOCITY &&
@@ -3569,6 +3553,7 @@ static bool recover_or_latch_can2_transient_failure(motion_device_state_t *state
     }
     state->can2_realtime_transient_recovery_count++;
     state->can2_realtime_last_recovery_ms = now_ms;
+    state->steer_endpoint.pending_mask = 0U;
     state->steer_group_active = false;
     state->steer_active_group_node5_only = false;
     state->steer_active_group_axis_mask = 0U;
@@ -3746,7 +3731,7 @@ static void observe_can2_node_recovery_state(motion_device_state_t *state,
                (uint32_t)(now_ms - feedback.last_tpdo1_ms) >=
                    ECU_CANOPEN_MOTION_FEEDBACK_STALE_RECOVERY_MS)));
         bool cia402_recovery_needed =
-            feedback.tpdo1_fresh &&
+            (feedback.tpdo1_fresh || feedback.statusword_from_sdo) &&
             (feedback.fault_latched != 0U ||
              (feedback.statusword & CIA402_STATUS_STATE_MASK) !=
                  CIA402_STATUS_OPERATION_ENABLED);
@@ -3852,7 +3837,8 @@ static void service_can2_node_recovery(motion_device_state_t *state,
             canopen, node_id, &feedback);
         bool vendor_fault_latched = feedback_read && feedback.tpdo1_valid &&
             feedback.fault_latched != 0U;
-        bool fault_present = feedback_read && feedback.tpdo1_valid &&
+        bool fault_present = feedback_read &&
+            (feedback.tpdo1_valid || feedback.statusword_from_sdo) &&
             (feedback.fault_latched != 0U ||
              (feedback.statusword & CIA402_STATUS_FAULT_BIT) != 0U);
         bool steer_node = can2_motion_node_is_steer(node_id);
@@ -4012,6 +3998,7 @@ static void reset_can2_realtime_motion_state(motion_device_state_t *state,
      */
     state->steer_realtime_last_flush_ms = 0U;
     state->drive_realtime_last_flush_ms = 0U;
+    state->steer_endpoint.pending_mask = 0U;
 
     state->steer_group_active = false;
     state->steer_active_group_sequence = 0U;
@@ -4029,6 +4016,9 @@ static void reset_can2_realtime_motion_state(motion_device_state_t *state,
     state->drive_group_active = false;
     state->drive_active_group_sequence = 0U;
     state->drive_next_group_valid = false;
+    state->steer_group_commanded_speed_counts_per_sec = 0;
+    state->steer_follow_band = MOTION_STEER_FOLLOW_BAND_HOLD;
+    steering_transition_planner_reset(&state->steer_transition_planner);
 
     state->presteer_drive_hold_active = false;
     state->presteer_target_reached = false;
@@ -4047,10 +4037,14 @@ static void reset_can2_realtime_motion_state(motion_device_state_t *state,
         state->drive_latest_velocity_valid[wheel] = true;
         state->drive_last_velocity_valid[wheel] = false;
         state->drive_last_velocity_units[wheel] = 0;
+        state->drive_last_current_10ma[wheel] = 0;
+        state->drive_latest_current_10ma[wheel] = 0;
+        state->drive_latest_command_kind[wheel] = MOTION_DRIVE_COMMAND_VELOCITY;
         state->drive_last_enable_requested[wheel] = false;
 
         state->steer_realtime_enabled[wheel] = false;
         state->steer_pending_target[wheel] = false;
+        state->steer_latest_target_valid[wheel] = false;
         state->steer_commanded_target_valid[wheel] = false;
         state->steer_commanded_target_counts[wheel] = 0;
         state->steer_commanded_velocity_counts_per_sec[wheel] = 0;
@@ -4063,6 +4057,7 @@ static bool can2_motion_high_voltage_ready(const motion_device_state_t *state)
 {
     return state != NULL &&
            state->last_motion_command_valid &&
+           command_source_allows_motion_output(state->last_motion_command.source) &&
            state->last_motion_command.high_voltage_enable &&
            state->last_motion_command.high_voltage_feedback_ready &&
            !state->last_motion_command.high_voltage_disable_request;
@@ -4082,6 +4077,193 @@ static bool can2_realtime_motion_state_needs_recovery(
            state->drive_next_group_valid ||
            (state->last_motion_command_valid &&
             state->last_motion_command.high_voltage_enable);
+}
+
+/* A cancelled FIFO does not cancel a synchronous RPDO already waiting in a
+ * drive. Overwrite each potentially staged channel, with bit 4 LOW and all
+ * outputs disabled, before the very next SYNC. Never trigger a return to 0. */
+static bool submit_can2_stop(motion_device_state_t *state,
+                             canopen_master_service_t *canopen,
+                             const ecu_hardware_config_t *config)
+{
+    canopen_master_pdo_request_t batch[4U * ECU_WHEEL_COUNT];
+    uint8_t count = 0U;
+    uint32_t sequence = next_drive_group_sequence(state);
+    const uint16_t disable = SERVO_DRIVE_CONTROL_DISABLE_VOLTAGE;
+    for (uint32_t wheel = 0U; wheel < ECU_WHEEL_COUNT; ++wheel) {
+        const ecu_canopen_node_config_t *drive = &config->drive_nodes[wheel];
+        const ecu_canopen_node_config_t *steer = &config->steer_nodes[wheel];
+        if (state->stop.clear_current &&
+            !build_drive_current_rpdo_request(&batch[count++], drive, disable, 0, sequence)) {
+            return false;
+        }
+        if (state->stop.clear_homing &&
+            !build_steer_zero_velocity_rpdo_request(&batch[count++], steer, disable, 0, sequence)) {
+            return false;
+        }
+        if (!build_drive_velocity_rpdo_request(&batch[count++], drive, disable, 0, sequence) ||
+            !build_steer_rpdo_request(&batch[count++], steer, disable, 0, sequence,
+                                      CANOPEN_MASTER_PDO_PHASE_STEER_ARM)) {
+            return false;
+        }
+    }
+    const canopen_master_pdo_group_descriptor_t descriptor = {
+        .expected_frames = count,
+        .arm_frame_count = count,
+        .axis_mask = ECU_STEER_REMOTE_COMMISSION_AXIS_MASK_ALL,
+        .sync_after_arm = true
+    };
+    if (!canopen_master_service_queue_pdo_batch_with_descriptor(
+            canopen, batch, count, &descriptor)) {
+        return false;
+    }
+    state->stop.group = sequence;
+    state->drive_safe_stop_count++;
+    return true;
+}
+
+static void begin_can2_stop(motion_device_state_t *state,
+                            canopen_master_service_t *canopen,
+                            uint32_t now_ms)
+{
+    can2_stop_state_t *stop = &state->stop;
+    *stop = (can2_stop_state_t){
+        .nmt_window_ms = now_ms,
+        /* A transmitted 6064 write with no ACK may have changed the
+         * coordinate system. Queued-but-unsent writes are simply dropped. */
+        .reference_uncertain = canopen->sdo_download_active &&
+                               canopen->active_download_request.index == ECU_CANOPEN_OBJ_ACTUAL_POSITION,
+        .clear_current = state->drive_active_group_kind == MOTION_DRIVE_COMMAND_CURRENT,
+        .clear_homing = state->steer_zero_calibration_state != MOTION_STEER_ZERO_CAL_IDLE
+    };
+    can2_stop_require_overwrite(stop, now_ms);
+    for (uint32_t wheel = 0U; wheel < ECU_WHEEL_COUNT; ++wheel) {
+        if (state->drive_last_command_kind[wheel] == MOTION_DRIVE_COMMAND_CURRENT ||
+            state->drive_latest_command_kind[wheel] == MOTION_DRIVE_COMMAND_CURRENT) {
+            stop->clear_current = true;
+        }
+    }
+    canopen_master_service_inhibit_downloads(canopen, true);
+    reset_can2_realtime_motion_state(state, canopen, now_ms);
+    state->last_motion_command_valid = false;
+    reset_can2_motion_operational_request(state);
+    state->steer_normal_pdo_allowed = false;
+    state->steer_safety_inhibited = true;
+    state->steer_zero_calibration_requested = false;
+    if (state->steer_zero_calibration_state == MOTION_STEER_ZERO_CAL_COMPLETE) {
+        /* A stop during the success indication must not undo a completed
+         * calibration. Match the ordinary successful HOME-exit path. */
+        steer_profile_setup_reset(state);
+        steer_zero_calibration_enter_state(state, MOTION_STEER_ZERO_CAL_IDLE, now_ms);
+    } else if (stop->clear_homing) {
+        /* Never resume a search after the operator regains control. Preserve
+         * the calibration FSM's rollback bookkeeping for the abort path. */
+        state->steer_zero_calibration_group_active = false;
+        steer_zero_begin_abort(state, now_ms);
+    }
+    if (state->steer_profile_setup_state != MOTION_STEER_PROFILE_COMPLETE) {
+        steer_profile_setup_reset(state);
+    }
+}
+
+/* Older boards can miss 0x288 while still receiving 0x188. Request actual
+ * 6041:00 evidence only for that known case; never replace a lost TPDO1
+ * stream that was previously present. The SDO runs in the background. */
+static void request_missing_node8_status(motion_device_state_t *state,
+                                         canopen_master_service_t *canopen,
+                                         uint32_t now_ms)
+{
+    const uint8_t node = ECU_CANOPEN_STEER_RR_NODE_ID;
+    canopen_node_feedback_t feedback;
+    if (ECU_CANOPEN_NODE8_TPDO1_ACCEPTANCE_WORKAROUND == 0U ||
+        (uint32_t)(now_ms - state->last_node8_status_request_ms) < ECU_CANOPEN_SDO_PERIOD_MS ||
+        !canopen_master_service_get_node_feedback(canopen, node, &feedback) ||
+        !feedback.feedback_fresh || feedback.tpdo1_rx_count != 0U) {
+        return;
+    }
+    state->last_node8_status_request_ms = now_ms;
+    (void)canopen_master_service_request_sdo_read(canopen, node,
+                                                ECU_CANOPEN_OBJ_STATUSWORD, 0U);
+}
+
+/* This gate consumes the whole command while a safety transaction owns CAN2.
+ * Normal target caching, steering setup and node repair must not run in it. */
+static bool can2_stop_owns_command(motion_device_state_t *state,
+                                   canopen_master_service_t *canopen,
+                                   const vehicle_actuator_command_t *command,
+                                   uint32_t sequence,
+                                   uint32_t now_ms)
+{
+    if (!commissioning_policy_allows_drive_rpdo()) {
+        return false;
+    }
+
+    can2_stop_state_t *stop = &state->stop;
+    /* Bus-off and a successful local rebuild can occur within one pump. */
+    bool interrupted = state->observed_bus_off_count != canopen->snapshot.bus_off_count;
+    state->observed_bus_off_count = canopen->snapshot.bus_off_count;
+    bool online = canopen->snapshot.initialized && canopen->snapshot.can_normal;
+    bool authorized = online && !interrupted && can2_zero_speed_operation_enable_permitted(command);
+
+    if (stop->phase == CAN2_STOP_INACTIVE) {
+        /* Disabled feedback collection uses this same stop/verify path.
+         * It can never satisfy the independent authorization check above. */
+        if (authorized || (!can2_motion_high_voltage_ready(state) &&
+                           !command->high_voltage_feedback_ready &&
+                           !command->can2_feedback_required)) {
+            return false;
+        }
+        begin_can2_stop(state, canopen, now_ms);
+    } else if (interrupted || (!online && (stop->group != 0U || stop->phase == CAN2_STOP_VERIFY))) {
+        canopen_master_service_cancel_realtime_pdo(canopen);
+        can2_stop_require_overwrite(stop, now_ms);
+    }
+
+    if (!authorized) {
+        stop->denied_sequence = sequence;
+    }
+    stop->restart_requested = authorized && sequence != stop->denied_sequence &&
+        command->can2_restart_neutral && command->active_gear == ECU_GEAR_REQUEST_P &&
+        !command->brake_release && !command_requests_drive_motion(command) &&
+        !command->track_assist_requested && !command->steer_zero_calibration_request;
+    state->last_result = online ? ECU_DEVICE_APPLY_OK : ECU_DEVICE_APPLY_BACKEND_OFFLINE;
+    return true;
+}
+
+static ecu_device_apply_result_t service_can2_stop(motion_device_state_t *state,
+                                                   canopen_master_service_t *canopen,
+                                                   const ecu_hardware_config_t *config,
+                                                   uint32_t now_ms)
+{
+    switch (can2_stop_poll(&state->stop, canopen, now_ms)) {
+    case CAN2_STOP_SEND_DISABLE:
+        if (!submit_can2_stop(state, canopen, config)) {
+            state->drive_group_failure_count++;
+            return ECU_DEVICE_APPLY_REJECTED;
+        }
+        break;
+    case CAN2_STOP_GROUP_FAILED:
+        state->drive_group_failure_count++;
+        break;
+    case CAN2_STOP_SAMPLE_FEEDBACK:
+        send_can2_feedback_sync_if_due(state, canopen, now_ms);
+        break;
+    case CAN2_STOP_RESUME_IN_ZERO:
+        /* Reuse the eight-node zero-traction and steering resync path.
+         * Never apply any part of the old command on this pass. */
+        canopen_master_service_inhibit_downloads(canopen, false);
+        if (state->steer_zero_calibration_state == MOTION_STEER_ZERO_CAL_ABORTING) {
+            state->steer_zero_calibration_state_enter_ms = now_ms;
+        }
+        state->stop.phase = CAN2_STOP_INACTIVE;
+        state->can2_partial_group_recovery_active = true;
+        state->can2_partial_group_recovery_start_ms = now_ms;
+        state->can2_partial_group_ready_since_ms = 0U;
+        break;
+    case CAN2_STOP_WAIT:
+        break;
+    }
+    return ECU_DEVICE_APPLY_OK;
 }
 
 static void request_can2_motion_nodes_operational(motion_device_state_t *state,
@@ -4304,6 +4486,7 @@ static void finish_completed_steer_group(motion_device_state_t *state,
                                          uint32_t now_ms)
 {
     uint32_t completed_group_sequence = state->steer_active_group_sequence;
+    bool new_endpoint = false;
     uint8_t axis_mask = state->steer_active_group_axis_mask != 0U ?
                         state->steer_active_group_axis_mask :
                         (state->steer_active_group_node5_only ? 0x01U :
@@ -4313,6 +4496,10 @@ static void finish_completed_steer_group(motion_device_state_t *state,
             continue;
         }
         int32_t target = state->steer_active_group_target_counts[wheel];
+        if (!state->steer_last_commanded_position_valid[wheel] ||
+            state->steer_last_commanded_position_counts[wheel] != target) {
+            new_endpoint = true;
+        }
         state->steer_last_commanded_position_valid[wheel] = true;
         state->steer_last_commanded_position_counts[wheel] = target;
         state->steer_commanded_target_valid[wheel] = true;
@@ -4322,6 +4509,13 @@ static void finish_completed_steer_group(motion_device_state_t *state,
             target != state->steer_latest_target_counts[wheel];
     }
 
+    /* TX completion is a baseline for later TPDOs, not proof of arrival.
+     * A same-target retry cannot earn another retry by completing locally. */
+    if (new_endpoint && commissioning_policy_allows_drive_rpdo() &&
+        !state->can2_recovery_steer_sync_pending &&
+        state->last_motion_command.source == COMMAND_SOURCE_REMOTE) {
+        steer_endpoint_begin(&state->steer_endpoint, now_ms);
+    }
     state->last_target_update_ms = now_ms;
     state->steer_group_complete_count++;
     state->can2_realtime_consecutive_failure_count = 0U;
@@ -4339,6 +4533,8 @@ static void finish_completed_steer_group(motion_device_state_t *state,
          * snapshot on its next cycle; no pre-fault velocity is retained. */
         state->can2_recovery_steer_sync_pending = false;
         state->can2_recovery_steer_group_sequence = 0U;
+        state->can2_wait_new_traction_command = true;
+        state->drive_next_group_valid = false;
         state->drive_realtime_last_flush_ms = 0U;
     }
 }
@@ -5102,6 +5298,9 @@ ecu_device_apply_result_t motion_device_apply(motion_device_state_t *state,
     if (state == 0 || canopen == 0 || config == 0 || command == 0) {
         return ECU_DEVICE_APPLY_INVALID_ARGUMENT;
     }
+    if (can2_stop_owns_command(state, canopen, command, command_sequence, now_ms)) {
+        return state->last_result;
+    }
     if (!canopen->snapshot.initialized || !canopen->snapshot.can_normal) {
         state->last_result = ECU_DEVICE_APPLY_BACKEND_OFFLINE;
         return state->last_result;
@@ -5133,6 +5332,17 @@ ecu_device_apply_result_t motion_device_apply(motion_device_state_t *state,
         command->high_voltage_feedback_ready;
     state->last_motion_command.source = command->source;
     state->last_motion_command.diagnostic = command->diagnostic;
+    if (command->source != COMMAND_SOURCE_REMOTE ||
+        command->steer_zero_calibration_request ||
+        command->motion_mode != state->last_motion_command.motion_mode) {
+        state->steer_endpoint.pending_mask = 0U;
+    }
+    if (command->inhibit_traction_increase &&
+        !state->last_motion_command.inhibit_traction_increase) {
+        state->drive_next_group_valid = false;
+        state->steer_endpoint.still_samples = 0U;
+    }
+    state->last_motion_command.inhibit_traction_increase = command->inhibit_traction_increase;
 
     bool steer_allowed = motion_device_update_steer_safety_gate(state,
                                                                 canopen,
@@ -5157,13 +5367,16 @@ ecu_device_apply_result_t motion_device_apply(motion_device_state_t *state,
         steer_allowed = false;
     }
 
-    int32_t steer_position_counts[ECU_WHEEL_COUNT] = {0};
+    /* Interlocks compare measured positions to the final mechanical
+     * posture. Only the PDO path consumes the planner's intermediate point. */
+    int32_t final_steer_counts[ECU_WHEEL_COUNT];
     for (uint32_t wheel = 0U; wheel < ECU_WHEEL_COUNT; ++wheel) {
-        steer_position_counts[wheel] =
+        final_steer_counts[wheel] =
             scaled_float_to_i32(command->target_steer_deg[wheel],
                                 config->steer_deg_to_counts);
     }
 
+    int32_t steer_position_counts[ECU_WHEEL_COUNT];
     int32_t steer_actual_position_counts[ECU_WHEEL_COUNT] = {0};
     uint8_t steer_feedback_fresh_mask =
         collect_steering_feedback_for_planner(state,
@@ -5171,18 +5384,13 @@ ecu_device_apply_result_t motion_device_apply(motion_device_state_t *state,
                                               config,
                                               steer_actual_position_counts);
     if (steering_transition_planner_mode_is_fixed_posture(command->motion_mode)) {
-        int32_t planned_steer_counts[ECU_WHEEL_COUNT] = {0};
-        if (steering_transition_planner_update(&state->steer_transition_planner,
-                                               command->motion_mode,
-                                               now_ms,
-                                               steer_feedback_fresh_mask,
-                                               steer_actual_position_counts,
-                                               steer_position_counts,
-                                               planned_steer_counts)) {
-            memcpy(steer_position_counts,
-                   planned_steer_counts,
-                   sizeof(steer_position_counts));
-        } else {
+        if (!steering_transition_planner_update(&state->steer_transition_planner,
+                                                command->motion_mode,
+                                                now_ms,
+                                                steer_feedback_fresh_mask,
+                                                steer_actual_position_counts,
+                                                final_steer_counts,
+                                                steer_position_counts)) {
             /* A fixed-posture transition without fresh TPDO feedback can
              * create a large unexpected jump.  Hold the best known safe target
              * and let the existing presteer/safety path block drive motion.
@@ -5206,24 +5414,27 @@ ecu_device_apply_result_t motion_device_apply(motion_device_state_t *state,
         }
     } else {
         steering_transition_planner_reset(&state->steer_transition_planner);
+        memcpy(steer_position_counts, final_steer_counts, sizeof(steer_position_counts));
     }
 
+    /* CAN2 runs at 2 ms, vehicle at 5 ms. Re-reading the same publication
+     * after the resync SYNC is not new traction authority. */
+    if (command_sequence != state->last_motion_command_sequence) {
+        state->can2_wait_new_traction_command = false;
+    }
     bool can2_recovery_allows_drive =
         state->can2_node_recovery_pending_mask == 0U &&
         !state->can2_partial_group_recovery_active &&
-        !state->can2_recovery_steer_sync_pending;
+        !state->can2_recovery_steer_sync_pending &&
+        !state->can2_wait_new_traction_command;
     bool drive_allowed_by_safety =
         drive_output_allowed(command) && steer_allowed &&
         can2_recovery_allows_drive;
-    bool drive_allowed =
-        drive_allowed_by_safety &&
-        presteer_gate_allows_drive(state,
-                                   canopen,
-                                   config,
-                                   command,
-                                   steer_position_counts,
-                                    drive_allowed_by_safety,
-                                    now_ms);
+    /* Evaluate on denial too: CAN3 must not retain an old valve-ready bit. */
+    bool posture_ready = presteer_gate_allows_drive(state, canopen, config, command,
+                                                    final_steer_counts,
+                                                    drive_allowed_by_safety, now_ms);
+    bool drive_allowed = drive_allowed_by_safety && posture_ready;
     bool drive_enable_requested =
         can2_zero_speed_operation_enable_permitted(command);
     bool track_assist_current_allowed =
@@ -5292,10 +5503,9 @@ ecu_device_apply_result_t motion_device_apply(motion_device_state_t *state,
             state->drive_velocity_mode_ready[wheel] = false;
         }
 
-        ok = cache_latest_steer_target(state,
-                                       wheel,
-                                       command->steer_zero_calibration_request ? 0 :
-                                       steer_position_counts[wheel]) && ok;
+        /* Exactly one target source. A setup refresh or throttle change must
+         * never replace a fixed-posture ramp point with the final angle. */
+        int32_t point = command->steer_zero_calibration_request ? 0 : steer_position_counts[wheel];
         if (!commissioning_policy_allows_steer4_remote() &&
             steer_allowed && (changed || refresh_due)) {
             ok = send_steer_command(canopen,
@@ -5303,8 +5513,10 @@ ecu_device_apply_result_t motion_device_apply(motion_device_state_t *state,
                                     state,
                                     wheel,
                                     command->target_steer_deg[wheel],
-                                    config->steer_deg_to_counts,
+                                    point,
                                     now_ms) && ok;
+        } else {
+            ok = cache_latest_steer_target(state, wheel, point) && ok;
         }
     }
 
@@ -5317,6 +5529,45 @@ ecu_device_apply_result_t motion_device_apply(motion_device_state_t *state,
     state->apply_count++;
     state->last_result = ok ? ECU_DEVICE_APPLY_OK : ECU_DEVICE_APPLY_REJECTED;
     return state->last_result;
+}
+
+/* Never enqueue a deferred correction. If the lane is occupied, a later
+ * cycle must check the command and feedback again. A new target always wins. */
+static bool retry_held_steering_endpoint(motion_device_state_t *state,
+                                         canopen_master_service_t *canopen,
+                                         const ecu_hardware_config_t *config,
+                                         uint32_t now_ms)
+{
+    steer_endpoint_t *watch = &state->steer_endpoint;
+    if (!watch->pending_mask || state->steer_transition_planner.active ||
+        state->can2_recovery_steer_sync_pending || state->can2_wait_new_traction_command) {
+        return false;
+    }
+    const int32_t *sent = state->steer_last_commanded_position_counts;
+    for (uint32_t wheel = 0U; wheel < ECU_WHEEL_COUNT; ++wheel) {
+        if (!state->steer_latest_target_valid[wheel] ||
+            !state->steer_last_commanded_position_valid[wheel] ||
+            i32_changed_beyond_deadband(sent[wheel], state->steer_latest_target_counts[wheel],
+                                        ECU_CANOPEN_STEER_POSITION_TRIGGER_THRESHOLD_COUNTS)) {
+            return false;
+        }
+    }
+    /* Keep observing arrivals, faults and the original deadline through
+     * isolated SBUS loss. Require fresh stationary evidence after recovery. */
+    bool due = steer_endpoint_retry_due(watch, canopen, config, sent, now_ms);
+    if (state->last_motion_command.inhibit_traction_increase) {
+        watch->still_samples = 0U;
+        return false;
+    }
+    if (!due ||
+        !canopen_master_service_realtime_pdo_idle(canopen) ||
+        !queue_steer_group(canopen, config, state, sent, now_ms)) {
+        return false;
+    }
+    watch->last_retry_mask = watch->pending_mask;
+    watch->retry_count++;
+    watch->pending_mask = 0U;
+    return true;
 }
 
 ecu_device_apply_result_t motion_device_flush_realtime(motion_device_state_t *state,
@@ -5342,17 +5593,19 @@ ecu_device_apply_result_t motion_device_flush_realtime(motion_device_state_t *st
     return ECU_DEVICE_APPLY_OK;
 #endif
 
+    if (state->stop.phase != CAN2_STOP_INACTIVE || can2_motion_high_voltage_ready(state)) {
+        request_missing_node8_status(state, canopen, now_ms);
+    }
+    if (state->stop.phase != CAN2_STOP_INACTIVE) {
+        return service_can2_stop(state, canopen, config, now_ms);
+    }
     observe_can2_node_recovery_state(state, canopen, now_ms);
     if (state->can2_node_recovery_pending_mask == 0U) {
         request_can2_motion_nodes_operational(state, canopen, config, now_ms);
     }
     if (!can2_motion_high_voltage_ready(state)) {
-        /* Do not create zero-velocity or steering groups against unpowered
-         * drives.  The orderly shutdown path sends explicit zero while high
-         * voltage feedback is still valid; after feedback is gone, repeatedly
-         * queueing then cancelling zero groups only floods CAN2 and can wedge
-         * the HPM nonblocking primary TX lane.
-         */
+        /* Active stops were serviced above, even with missing HV feedback.
+         * Do not flood an unpowered cold bus with ordinary motion groups. */
         return ECU_DEVICE_APPLY_OK;
     }
     send_can2_feedback_sync_if_due(state, canopen, now_ms);
@@ -5489,7 +5742,7 @@ ecu_device_apply_result_t motion_device_flush_realtime(motion_device_state_t *st
                                       (uint32_t)(now_ms -
                                                  state->steer_realtime_last_flush_ms);
                 state->steer_realtime_last_flush_ms = now_ms;
-                if (build_steer_group_targets(state, config, elapsed_ms, next_targets)) {
+                if (build_steer_group_targets(state, elapsed_ms, next_targets)) {
                     memcpy(state->steer_next_group_target_counts,
                            next_targets,
                            sizeof(state->steer_next_group_target_counts));
@@ -5559,7 +5812,10 @@ ecu_device_apply_result_t motion_device_flush_realtime(motion_device_state_t *st
         send_can2_feedback_sync_if_due(state, canopen, now_ms);
         return flush_drive_velocity_realtime(state, canopen, config, now_ms);
     }
-    if (!build_steer_group_targets(state, config, elapsed_ms, target_counts)) {
+    if (!build_steer_group_targets(state, elapsed_ms, target_counts)) {
+        if (retry_held_steering_endpoint(state, canopen, config, now_ms)) {
+            return ECU_DEVICE_APPLY_OK;
+        }
         canopen_master_service_note_pdo_same_target_coalesced(canopen);
         return flush_drive_velocity_realtime(state, canopen, config, now_ms);
     }

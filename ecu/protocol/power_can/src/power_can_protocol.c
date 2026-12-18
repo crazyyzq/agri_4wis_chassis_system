@@ -128,13 +128,19 @@ bool power_can_parse_bms_status(const ecu_can_frame_t *frame,
         return false;
     }
 
+    /* KPB20 V1.7 section 5.2: life runs from 0 to 14. 0xF invalidates
+     * the entire report. Do not renew or replace the last contactor sample. */
+    uint8_t life = frame->data[0] >> 4;
+    if (life == 0x0FU) {
+        return false;
+    }
     memset(out, 0, sizeof(*out));
     uint16_t voltage_raw = power_can_read_u16_le(&frame->data[1]);
     uint16_t current_raw = power_can_read_u16_le(&frame->data[3]);
     out->valid = voltage_raw != 0xFFFFU &&
                  current_raw != 0xFFFFU &&
                  frame->data[5] != 0xFFU;
-    out->life = (frame->data[0] >> 4) & 0x0FU;
+    out->life = life;
     out->pack_voltage_dv = voltage_raw;
     out->pack_current_da = power_can_current_da_from_bms_raw(current_raw);
     out->soc_half_percent = frame->data[5];

@@ -9,7 +9,7 @@ static uint16_t power_on_precondition_block_mask(
     if (preconditions->active_gear != ECU_GEAR_REQUEST_P) {
         mask |= REMOTE_POWER_BLOCK_GEAR_NOT_P;
     }
-    if (!preconditions->zero_speed) {
+    if (!preconditions->standstill_permitted) {
         mask |= REMOTE_POWER_BLOCK_SPEED_NOT_ZERO;
     }
     if (!preconditions->throttle_low) {
@@ -37,7 +37,7 @@ static bool power_down_preconditions_ok(const remote_preconditions_t *preconditi
 {
     return preconditions->active_gear == ECU_GEAR_REQUEST_P &&
            preconditions->zero_speed &&
-           preconditions->brake_applied &&
+           preconditions->standstill_permitted &&
            preconditions->hydraulic_stopped &&
            !preconditions->adjustment_active &&
            !preconditions->active_transition &&
@@ -48,6 +48,7 @@ static void request_safe_power_down(remote_power_fsm_t *fsm,
                                     const remote_preconditions_t *preconditions)
 {
     if (power_down_preconditions_ok(preconditions)) {
+        fsm->require_center = true;
         fsm->high_voltage_enable_request = false;
         fsm->high_voltage_disable_request = true;
         fsm->state = REMOTE_POWER_OFF;
@@ -75,6 +76,7 @@ void remote_power_fsm_init(remote_power_fsm_t *fsm, uint32_t now_ms)
     fsm->hold_position = REMOTE_POS_CENTER;
     fsm->hold_since_ms = now_ms;
     fsm->power_on_block_mask = 0U;
+    fsm->require_center = true;
     fsm->high_voltage_enable_request = false;
     fsm->high_voltage_disable_request = false;
     fsm->orderly_shutdown_request = false;
@@ -91,6 +93,18 @@ void remote_power_fsm_update(remote_power_fsm_t *fsm,
         return;
     }
 
+    /* The remote task may run several times per receiver frame. Do not
+     * complete a hold on a cached endpoint, or drop an accepted release
+     * pulse between frames. Safety changes always take priority. */
+    if (!preconditions->link_online || !preconditions->arm_ready ||
+        preconditions->estop_latched || preconditions->a_class_fault) {
+        fsm->require_center = true;
+    }
+    if (input->sbus_sample_repeated && !preconditions->estop_latched &&
+        !preconditions->a_class_fault) {
+        return;
+    }
+
     fsm->request_rejected = false;
     fsm->high_voltage_disable_request = false;
     fsm->orderly_shutdown_request = false;
@@ -104,11 +118,27 @@ void remote_power_fsm_update(remote_power_fsm_t *fsm,
          * A later operator low-hold performs the explicit safe power-down.
          */
         fsm->state = REMOTE_POWER_SHUTDOWN_PROTECT;
+        fsm->hold_position = REMOTE_POS_CENTER;
+        fsm->hold_since_ms = input->now_ms;
         fsm->high_voltage_disable_request = false;
         fsm->diagnostic = preconditions->a_class_fault ? DIAG_A_CLASS_FAULT : DIAG_CONTROLLED_STOP_ACTIVE;
         return;
     }
 
+    /* Neither clearing an estop nor crossing the analog threshold gap
+     * counts as a release. Never block an explicit low-hold shutdown. */
+    if (preconditions->link_online && preconditions->arm_ready &&
+        input->sbus_valid && !input->power_outside_center &&
+        input->power == REMOTE_POS_CENTER && input->traction_quality == REMOTE_TRACTION_NORMAL) {
+        fsm->require_center = false;
+    }
+    if (fsm->require_center && !fsm->high_voltage_enable_request && input->power == REMOTE_POS_HIGH) {
+        fsm->power_on_block_mask |= REMOTE_POWER_BLOCK_CH4_RETURN;
+        fsm->state = REMOTE_POWER_REJECTED;
+        fsm->request_rejected = true;
+        fsm->diagnostic = DIAG_REJECT_POWER_PRECONDITION;
+        return;
+    }
     if (input->power != REMOTE_POS_HIGH && input->power != REMOTE_POS_LOW) {
         fsm->hold_position = input->power;
         fsm->hold_since_ms = input->now_ms;
@@ -120,12 +150,12 @@ void remote_power_fsm_update(remote_power_fsm_t *fsm,
     if (input->power != fsm->hold_position) {
         fsm->hold_position = input->power;
         fsm->hold_since_ms = input->now_ms;
+        fsm->state = input->power == REMOTE_POS_HIGH ?
+                     REMOTE_POWER_ON_REQUESTED : REMOTE_POWER_DOWN_REQUESTED;
         return;
     }
 
     if (!ecu_time_elapsed(input->now_ms, fsm->hold_since_ms, config->power_long_press_ms)) {
-        fsm->state = input->power == REMOTE_POS_HIGH ?
-                     REMOTE_POWER_ON_REQUESTED : REMOTE_POWER_DOWN_REQUESTED;
         return;
     }
 
@@ -142,6 +172,7 @@ void remote_power_fsm_update(remote_power_fsm_t *fsm,
         } else {
             fsm->state = REMOTE_POWER_REJECTED;
             fsm->high_voltage_enable_request = false;
+            fsm->require_center = true;
             fsm->request_rejected = true;
             fsm->diagnostic = DIAG_REJECT_POWER_PRECONDITION;
         }

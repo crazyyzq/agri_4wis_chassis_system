@@ -268,6 +268,35 @@ static void print_milli_value(int32_t value)
 }
 #endif
 
+/* An EMCY and its zero reset can both arrive between two diagnostic prints.
+ * Report the last nonzero event once per counter change, even in compact mode.
+ * These are historical events, not an assertion that a drive is still faulted. */
+static void print_lift_emcy_events(const runtime_monitor_snapshot_t *snapshot)
+{
+    static uint32_t reported[ECU_WHEEL_COUNT];
+    const ecu_hardware_config_t *config = ecu_hardware_config_default();
+    for (uint32_t leg = 0U; leg < ECU_WHEEL_COUNT; ++leg) {
+        const uint8_t node = config->lift_nodes[leg].node_id;
+        if (node == 0U || node >= CANOPEN_MASTER_NODE_FEEDBACK_SLOTS) {
+            continue;
+        }
+        const canopen_node_feedback_t *feedback =
+            &snapshot->can3_canopen_snapshot.node_feedback[node];
+        if (feedback->emcy_fault_count == 0U ||
+            feedback->emcy_fault_count == reported[leg]) {
+            continue;
+        }
+        reported[leg] = feedback->emcy_fault_count;
+        printf("[ECU LIFT EMCY] node=%u code=0x%04x info=0x%08lx count=%lu ms=%lu latch=0x%08lx\r\n",
+               (unsigned int)node,
+               (unsigned int)feedback->last_emcy_fault_code,
+               (unsigned long)feedback->last_emcy_fault_info,
+               (unsigned long)feedback->emcy_fault_count,
+               (unsigned long)feedback->last_emcy_fault_ms,
+               (unsigned long)feedback->fault_latched);
+    }
+}
+
 void runtime_monitor_print_cpu0(const runtime_monitor_snapshot_t *snapshot)
 {
     if (snapshot == 0) {
@@ -277,7 +306,8 @@ void runtime_monitor_print_cpu0(const runtime_monitor_snapshot_t *snapshot)
     printf("[ECU BUILD] profile=%s build_profile=%s policy=%s "
            "remote_range_deg=%s axis_mask=0x0F "
            "drive_rpdo=%s can3_rpdo=%s "
-           "mapping_write=%u flash_write=0 brake_control=none\r\n",
+           "mapping_write=%u flash_write=0 brake_control=none "
+           "lift_speed_um_s=%lu lift_profile_velocity=%ld\r\n",
            ECU_BUILD_PROFILE_TEXT,
            ECU_BUILD_PROFILE_TEXT,
            commissioning_policy_text(),
@@ -291,10 +321,12 @@ void runtime_monitor_print_cpu0(const runtime_monitor_snapshot_t *snapshot)
                ECU_CANOPEN_COMMISSIONING_POLICY ==
                    ECU_CANOPEN_COMMISSIONING_POLICY_PDO_OUTPUT_ENABLED &&
                ECU_COMMISSIONING_STEER_ONLY_MODE == 0),
-           (unsigned int)ECU_ENABLE_MAINTENANCE_SDO_WRITES);
+           (unsigned int)ECU_ENABLE_MAINTENANCE_SDO_WRITES,
+           (unsigned long)(ECU_LIFT_INTERPOLATION_SPEED_MM_S * 1000.0f),
+           (long)ECU_LIFT_PROFILE_VELOCITY_UNITS);
 
     printf("[ECU MON] t=%lu seq=%lu led=%s sbus_valid=%s sbus_conn=%s fs=%s "
-           "frames=%lu dec_err=%lu link=%s "
+           "frames=%lu dec_err=%lu link=%s lost=%u traction_q=%u "
            "arm=%s gear_fsm=%s power=%s pwr_ch4=%u pwr_blk=0x%02x "
            "auth=%s adjust=%s "
            "estop=%s diag=%s "
@@ -311,6 +343,8 @@ void runtime_monitor_print_cpu0(const runtime_monitor_snapshot_t *snapshot)
            (unsigned long)snapshot->sbus_frame_count,
            (unsigned long)snapshot->sbus_decode_error_count,
            link_state_text(snapshot->link_state),
+           (unsigned int)snapshot->sbus_frame_lost,
+           (unsigned int)snapshot->traction_quality,
            arm_state_text(snapshot->arm_state),
            gear_state_text(snapshot->gear_state),
            power_state_text(snapshot->power_state),
@@ -413,7 +447,8 @@ void runtime_monitor_print_cpu0(const runtime_monitor_snapshot_t *snapshot)
            "assist[k=%u/%u/%u/%u en=%u/%u/%u/%u cmd=%d/%d/%d/%d act=%d/%d/%d/%d "
            "ov=0x%02x fb_bad=0x%02x grp=%lu/%lu] "
            "recover=%lu consec_fail=%lu last_recover_ms=%lu "
-           "node_recover=0x%02x stale=0x%02x partial=%s steer_resync=%s partial_ok=%lu\r\n",
+           "node_recover=0x%02x stale=0x%02x partial=%s steer_resync=%s partial_ok=%lu "
+           "stop=%u wait=0x%02x nmt=%lu ref_uncertain=%u cmd_stale=%lu steer_retry=%lu/0x%02x\r\n",
            (unsigned long)snapshot->can2_canopen_snapshot.pdo_queued_count,
            (unsigned long)snapshot->can2_canopen_snapshot.pdo_dropped_count,
            (unsigned long)snapshot->can2_canopen_snapshot.pdo_tx_count,
@@ -473,7 +508,14 @@ void runtime_monitor_print_cpu0(const runtime_monitor_snapshot_t *snapshot)
            (unsigned int)snapshot->can2_stale_feedback_mask,
            bool_text(snapshot->can2_partial_group_recovery_active),
            bool_text(snapshot->can2_recovery_steer_sync_pending),
-           (unsigned long)snapshot->can2_partial_group_recovery_count);
+           (unsigned long)snapshot->can2_partial_group_recovery_count,
+           (unsigned int)snapshot->can2_stop_phase,
+           (unsigned int)snapshot->can2_stop_awaiting_nodes,
+           (unsigned long)snapshot->can2_canopen_snapshot.nmt_command_count,
+           (unsigned int)snapshot->can2_reference_uncertain,
+           (unsigned long)snapshot->can2_command_stale_count,
+           (unsigned long)snapshot->steer_endpoint_retry_count,
+           (unsigned int)snapshot->steer_endpoint_retry_mask);
 
     /* Keep hydraulic commissioning observable without enabling the full verbose
      * monitor.  The full verbose block is intentionally heavy and can disturb
@@ -546,6 +588,7 @@ void runtime_monitor_print_cpu0(const runtime_monitor_snapshot_t *snapshot)
            (unsigned int)snapshot->can3_canopen_snapshot.pdo_failed_frames,
            (unsigned int)snapshot->lift_hydraulic_result,
            (unsigned int)snapshot->local_io_result);
+    print_lift_emcy_events(snapshot);
 
 #if ECU_DEBUG_MONITOR_VERBOSE
     printf("[ECU SBUS RAW]");

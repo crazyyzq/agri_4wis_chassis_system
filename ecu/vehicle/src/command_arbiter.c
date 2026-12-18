@@ -12,9 +12,6 @@ void vehicle_actuator_command_safe_default(vehicle_actuator_command_t *out)
     out->motion_mode = ECU_MOTION_MODE_POSITIVE_ACKERMANN;
     out->active_gear = ECU_GEAR_REQUEST_P;
     out->target_speed_mps = 0.0f;
-    out->ackermann_linked = false;
-    out->steering_wheelbase_mm = ECU_VEHICLE_WHEELBASE_MM;
-    out->steering_track_width_mm = ECU_VEHICLE_TRACK_WIDTH_DEFAULT_MM;
     for (uint8_t i = 0U; i < ECU_WHEEL_COUNT; ++i) {
         out->target_wheel_speed_mps[i] = 0.0f;
         out->target_steer_deg[i] = 0.0f;
@@ -25,6 +22,9 @@ void vehicle_actuator_command_safe_default(vehicle_actuator_command_t *out)
     out->lift_request = VEHICLE_LIFT_REQUEST_SAFE_STOP;
     out->track_rate_mm_s = 0.0f;
     out->brake_release = false;
+    out->inhibit_traction_increase = false;
+    out->can2_restart_neutral = false;
+    out->can2_feedback_required = false;
     out->steer_commission_interlock_ok = false;
     out->steer_commission_steering_neutral = false;
     out->steer_zero_calibration_request = false;
@@ -90,18 +90,18 @@ static float apply_driving_direction_to_speed(ecu_motion_mode_t mode, float spee
     return motion_mode_reverses_driving_direction(mode) ? -speed_mps : speed_mps;
 }
 
-static float remote_speed_command_mps(const remote_control_request_t *remote, ecu_motion_mode_t mode)
+static float remote_speed_command_mps(const remote_control_request_t *remote, float full_scale_mps)
 {
-    if (remote->active_gear == ECU_GEAR_REQUEST_P) {
+    if (remote->active_gear == ECU_GEAR_REQUEST_P ||
+        remote->traction_quality == REMOTE_TRACTION_RAMP_DOWN) {
         return 0.0f;
     }
 
-    float speed = scale_positive_per_mille(remote->throttle_per_mille,
-                                           ECU_REMOTE_MAX_SPEED_MPS);
+    float speed = scale_positive_per_mille(remote->throttle_per_mille, full_scale_mps);
     if (remote->active_gear == ECU_GEAR_REQUEST_R) {
         speed = -speed;
     }
-    return apply_driving_direction_to_speed(mode, speed);
+    return apply_driving_direction_to_speed(remote->active_motion_mode, speed);
 }
 
 static bool remote_requests_brake_release(const remote_control_request_t *remote)
@@ -159,7 +159,6 @@ static void apply_commissioning_steer_only_direct_targets(vehicle_actuator_comma
     if (out == 0) {
         return;
     }
-    out->ackermann_linked = false;
     for (uint32_t wheel = 0U; wheel < ECU_WHEEL_COUNT; ++wheel) {
         out->target_wheel_speed_mps[wheel] = 0.0f;
         out->target_steer_deg[wheel] = steer_deg;
@@ -294,8 +293,8 @@ static void apply_track_adjust_steering_posture(vehicle_actuator_command_t *out)
     /* Track-width adjustment is a CAN2/CAN3 coordinated mode:
      * - steering first moves into the sideways track posture;
      * - CAN3 may open the valve only after the CAN2 presteer gate reports ready;
-     * - drive current is enabled later by the executor only after the valve is
-     *   actually open.  This function only builds the coherent steering intent.
+     * - current is gated on matching CAN3 intent and IO output confirmation.
+     * This function only builds the coherent steering intent.
      *
      * The TRACK_EXITING state also calls this helper so the wheels remain
      * visibly sideways for ECU_REMOTE_TRACK_ASSIST_CENTER_EXIT_MS after CH14
@@ -323,11 +322,7 @@ static void apply_track_adjust_drive_assist(vehicle_actuator_command_t *out,
         return;
     }
 
-    /* This helper only expresses the configured assist-current intent. The
-     * executor clears these currents until CAN3 reports that one of the
-     * track-width valves is actually energized, preventing a wheel from
-     * pushing a closed hydraulic circuit.
-     */
+    /* The executor gates this intent on the requested valve direction. */
     out->brake_release = true;
     for (uint32_t wheel = 0U; wheel < ECU_WHEEL_COUNT; ++wheel) {
         float outward_sign = track_config->assist_torque_sign[wheel];
@@ -357,11 +352,15 @@ static void apply_remote_adjust_command(const remote_control_request_t *remote,
         return;
     }
 
-    /* HOME-center neutral is an intentional operator stop request. The CAN3
-     * owner cancels the old interpolation endpoint and synchronously disables
-     * all four lift axes. Safety overrides and leaving the adjustment domain
-     * retain SAFE_STOP from the complete command default instead. */
-    out->lift_request = VEHICLE_LIFT_REQUEST_NEUTRAL_STOP;
+    /* Only physical CH2 neutral acknowledges a stopped lift. Track width or
+     * suspension may take priority with CH2 still held; that is a SAFE_STOP,
+     * never permission to restart an interrupted lift when priority returns. */
+    if (remote->clearance_per_mille > ECU_REMOTE_CLEARANCE_EXTEND_PER_MILLE_MAX &&
+        remote->clearance_per_mille < ECU_REMOTE_CLEARANCE_RETRACT_PER_MILLE_MIN) {
+        out->lift_request = VEHICLE_LIFT_REQUEST_NEUTRAL_STOP;
+    } else {
+        out->lift_request = VEHICLE_LIFT_REQUEST_SAFE_STOP;
+    }
 
     if (remote_adjust_state_allows_clearance(remote->adjust_state) &&
         remote->clearance_per_mille <= ECU_REMOTE_CLEARANCE_EXTEND_PER_MILLE_MAX) {
@@ -374,7 +373,7 @@ static void apply_remote_adjust_command(const remote_control_request_t *remote,
          *
          *   right stick up   -> extend legs toward 490 mm
          *   right stick down -> retract legs toward 10 mm
-         *   middle band      -> decelerate, level all four legs, then brake
+         *   middle band      -> cancel the endpoint and brake all four legs
          */
         height_rate = ECU_REMOTE_MAX_HEIGHT_RATE_MM_S;
         out->target_height_mm = ECU_REMOTE_MAX_HEIGHT_TARGET_MM;
@@ -461,8 +460,15 @@ void command_arbiter_update(const remote_control_request_t *remote,
 
     /* priority: hardware safety > estop/failsafe > controlled stop > remote > auto. */
     if (remote_has_priority(remote)) {
+        /* D is operator-forward at either end of the vehicle. Select the
+         * range before converting to the fixed vehicle-frame speed sign. */
+        bool forward_ackermann = remote->active_gear == ECU_GEAR_REQUEST_D &&
+            (remote->active_motion_mode == ECU_MOTION_MODE_POSITIVE_ACKERMANN ||
+             remote->active_motion_mode == ECU_MOTION_MODE_REVERSE_ACKERMANN);
         motion_control_limits_t limits = {
-            .max_speed_mps = ECU_REMOTE_MAX_SPEED_MPS,
+            .max_speed_mps = forward_ackermann ? ECU_REMOTE_MAX_SPEED_MPS :
+                                                 ECU_DRIVE_COMMISSIONING_MAX_SPEED_MPS,
+            .speed_at_fastest_wheel = forward_ackermann,
             .max_steer_deg = ECU_REMOTE_MAX_STEER_DEG,
             .wheelbase_mm = ECU_VEHICLE_WHEELBASE_MM,
             .track_width_mm = ECU_VEHICLE_TRACK_WIDTH_DEFAULT_MM,
@@ -471,6 +477,8 @@ void command_arbiter_update(const remote_control_request_t *remote,
         out->motion_mode = remote->active_motion_mode;
         out->active_gear = remote->active_gear;
         out->brake_release = remote_requests_brake_release(remote);
+        out->inhibit_traction_increase = remote->traction_quality != REMOTE_TRACTION_NORMAL;
+        out->can2_restart_neutral = remote->fresh_neutral;
         out->high_voltage_enable = remote->high_voltage_enable_request;
         out->high_voltage_disable_request = remote->high_voltage_disable_request;
         out->steer_zero_calibration_request =
@@ -498,7 +506,7 @@ void command_arbiter_update(const remote_control_request_t *remote,
             (int16_t)(remote->steer_per_mille * ECU_REMOTE_STEER_INPUT_SIGN),
             ECU_REMOTE_MAX_STEER_DEG);
         motion_control_build_candidate(remote->active_motion_mode,
-                                       remote_speed_command_mps(remote, remote->active_motion_mode),
+                                       remote_speed_command_mps(remote, limits.max_speed_mps),
                                        steer_deg,
                                        &limits,
                                        out);
@@ -525,7 +533,8 @@ void command_arbiter_update(const remote_control_request_t *remote,
         out->active_gear = auto_gear_from_speed(auto_request->target_speed_mps);
         out->brake_release = auto_requests_brake_release(auto_request);
         motion_control_limits_t limits = {
-            .max_speed_mps = ECU_REMOTE_MAX_SPEED_MPS,
+            .max_speed_mps = ECU_DRIVE_COMMISSIONING_MAX_SPEED_MPS,
+            .speed_at_fastest_wheel = false,
             .max_steer_deg = ECU_REMOTE_MAX_STEER_DEG,
             .wheelbase_mm = ECU_VEHICLE_WHEELBASE_MM,
             .track_width_mm = ECU_VEHICLE_TRACK_WIDTH_DEFAULT_MM,

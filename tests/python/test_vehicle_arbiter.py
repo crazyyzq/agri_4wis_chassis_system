@@ -83,15 +83,14 @@ def test_reverse_ackermann_uses_rear_as_driving_forward(root: pathlib.Path) -> N
         "mode == ECU_MOTION_MODE_REVERSE_ACKERMANN",
         "apply_driving_direction_to_speed",
         "return motion_mode_reverses_driving_direction(mode) ? -speed_mps : speed_mps",
-        "remote_speed_command_mps(const remote_control_request_t *remote, ecu_motion_mode_t mode)",
-        "apply_driving_direction_to_speed(mode, speed)",
+        "apply_driving_direction_to_speed(remote->active_motion_mode, speed)",
         "auto_speed_command_mps",
         "auto_request->requested_mode",
     ]:
         assert token in arbiter_c, token
 
     remote_call = arbiter_c.split("motion_control_build_candidate(remote->active_motion_mode", 1)[1]
-    assert "remote_speed_command_mps(remote, remote->active_motion_mode)" in remote_call
+    assert "remote_speed_command_mps(remote, limits.max_speed_mps)" in remote_call
 
     auto_block = arbiter_c.split("if (remote != 0 && remote->auto_control_allowed", 1)[1]
     assert "out->active_gear = auto_gear_from_speed(auto_request->target_speed_mps)" in auto_block
@@ -274,8 +273,10 @@ def test_track_width_assist_is_presteered_and_valve_gated(root: pathlib.Path) ->
     assert "s_runtime.motion.presteer_target_reached" in executor_c
     assert "track_gate_request_timestamp_ms" in executor_c
     assert "track_assist_steer_ready_eval_ms" in executor_c
-    assert "timestamp_reached(s_runtime.motion.track_assist_steer_ready_eval_ms" in executor_c
-    assert "gate_track_valves_until_presteer_ready(&command, command_timestamp_ms)" in can3_flush
+    assert "timestamp_reached(ready_ms, s_runtime.track_gate_request_timestamp_ms)" in executor_c
+    assert "__atomic_store_n(&s_runtime.track_ready_ms" in executor_c
+    assert "__atomic_load_n(&s_runtime.track_ready_ms" in executor_c
+    assert "gate_track_valves_until_presteer_ready(&command, command_timestamp_ms, now_ms)" in can3_flush
 
     can2_flush = executor_c.split("vehicle_command_executor_flush_can2_motion", 1)[1].split(
         "vehicle_command_executor_flush_can3_lift_hydraulic", 1
@@ -283,6 +284,8 @@ def test_track_width_assist_is_presteered_and_valve_gated(root: pathlib.Path) ->
     assert "gate_track_assist_current_until_valve_open" in executor_c
     assert "s_runtime.lift_hydraulic.last_valve_mask" in executor_c
     assert "gate_track_assist_current_until_valve_open(&command)" in can2_flush
+    assert "__atomic_store_n(&s_runtime.track_applied_mask" in executor_c
+    assert "requested == intent && requested == applied" in executor_c
 
     for token in [
         "build_drive_current_rpdo_request",
@@ -542,9 +545,9 @@ def test_can2_motion_uses_one_coherent_four_axis_setpoint_shaper(root: pathlib.P
         "integer_sqrt_u64",
         "current_velocity_counts_per_sec",
         "output_velocity_counts_per_sec",
-        "advance_steering_common_progress",
-        "common_step",
-        "next_group_speed",
+        "signs_are_opposite",
+        "approach_signed",
+        "scale_axis_acceleration",
         "ECU_CANOPEN_STEER_TARGET_REVERSAL_DECEL_COUNTS_PER_SEC2",
         "reversal_through_zero",
     ]:

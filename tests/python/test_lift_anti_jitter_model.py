@@ -11,6 +11,23 @@ UINT32_MASK = (1 << 32) - 1
 COUNTS_PER_MM = 131072 * 2
 
 
+def test_lift_speed_override_keeps_remote_command_and_diagnostics_consistent(
+    root: pathlib.Path,
+) -> None:
+    config = _read(root, "ecu/config/include/ecu_config.h")
+    monitor = _read(root, "ecu/diag/src/runtime_monitor.c")
+    cmake = _read(root, "ecu/apps/agri_chassis_control_cpu0/CMakeLists.txt")
+    assert "#ifndef ECU_LIFT_INTERPOLATION_SPEED_MM_S" in config
+    assert "#define ECU_LIFT_INTERPOLATION_SPEED_MM_S" in config
+    assert "ECU_LIFT_MM_TO_COUNTS * ECU_LIFT_INTERPOLATION_SPEED_MM_S" in config
+    assert "#define ECU_REMOTE_MAX_HEIGHT_RATE_MM_S   ECU_LIFT_INTERPOLATION_SPEED_MM_S" in config
+    assert "#ifndef ECU_LIFT_PROFILE_VELOCITY_UNITS" in config
+    assert "lift_speed_um_s=%lu" in monitor
+    assert "lift_profile_velocity=%ld" in monitor
+    assert 'sdk_compile_definitions("-DECU_LIFT_INTERPOLATION_SPEED_MM_S=${ECU_LIFT_SPEED_MM_S}")' in cmake
+    assert 'sdk_compile_definitions("-DECU_LIFT_PROFILE_VELOCITY_UNITS=${ECU_LIFT_PROFILE_VELOCITY_RAW}")' in cmake
+
+
 def test_lift_preoperational_bootstrap_does_not_require_tpdo(root: pathlib.Path) -> None:
     source = _read(root, "ecu/devices/src/lift_hydraulic_device.c")
     stopped = source.split(
@@ -331,9 +348,9 @@ def test_lift_range_reject_cannot_loop_enable_and_sdo_setup(
         "            LIFT_INTERPOLATION_STATE_STARVATION_CLEARING)",
         1,
     )[0]
-    assert stopping.index("if (state->lift_prepared_disabled)") < stopping.index(
-        "begin_lift_interpolation_setup"
-    )
+    assert "state->lift_interpolation_state = LIFT_INTERPOLATION_STATE_STOPPED" in stopping
+    assert "begin_lift_interpolation_setup" not in stopping
+    assert "begin_prepared_lift_enable" not in stopping
 
     ready = lift_c.split(
         "LIFT_INTERPOLATION_STATE_READY_TO_SWITCH_ON", 2
@@ -392,25 +409,21 @@ def test_canopen_emcy_observer_preserves_7390_and_fits_hardware_filters(
     refresh = lift_c.split("static bool refresh_lift_feedback", 1)[1].split(
         "static bool servo_setup_feedback_allows_ready", 1
     )[0]
-    read_axis = lift_c.split("static bool read_lift_axis_feedback", 1)[1].split(
-        "static bool refresh_lift_feedback", 1
-    )[0]
-    assert "feedback.emcy_fault_count" in refresh or "emcy_fault_count" in refresh
+    assert "feedback.emcy_fault_count" in refresh
+    assert "feedback.bootup_count != state->lift_bootup_count_seen[leg]" in refresh
     assert "state->lift_emcy_fault_count_seen[leg]" in refresh
     assert "fault_mask |= (1UL << leg)" in refresh
     assert "uint32_t fault_mask = state->lift_axis_fault_mask" in refresh
-    assert "feedback.tpdo1_fresh && feedback.fault_latched != 0U" in read_axis
+    assert "feedback.tpdo1_fresh && feedback.fault_latched != 0U" in refresh
 
     fault_disable = lift_c.split(
         "static bool queue_lift_axis_fault_disable", 1
     )[1].split("static void reset_lift_motion_state", 1)[0]
     assert "SERVO_DRIVE_CONTROL_DISABLE_VOLTAGE" in fault_disable
     assert "LIFT_INTERPOLATION_STATE_STOPPING" in fault_disable
-    # Enabled phases share the coherent four-axis disable path, while the two
-    # already-disabled phases invalidate their prepared state and require the
-    # complete SDO setup before another motion attempt.
-    assert lift_c.count("queue_lift_axis_fault_disable(state, canopen, config)") >= 4
-    assert lift_c.count("state->lift_axis_fault_mask != 0U") >= 6
+    assert "state->lift_restart_requires_neutral = true" in fault_disable
+    assert "return all_fresh && fault_mask == 0U" in refresh
+    assert refresh.index("continue;") < refresh.index("state->lift_emcy_fault_count_seen[leg]")
     setup_complete = lift_c.split("static bool lift_setup_completed", 1)[1].split(
         "static int32_t lift_interpolation_delta_counts", 1
     )[0]
@@ -430,11 +443,13 @@ def test_canopen_emcy_observer_preserves_7390_and_fits_hardware_filters(
     )[0]
     assert "begin_lift_interpolation_setup" in sticky_fault
     assert "LIFT_INTERPOLATION_STATE_FAULT" not in sticky_fault
+    assert stopped.index("if (state->lift_restart_requires_neutral)") < stopped.index(
+        "state->lift_axis_fault_mask != 0U")
     assert "canopen->snapshot.steer_tpdo_observer_ready" in process
     assert "canopen->snapshot.emcy_observer_registered" in process
     assert "if (safe_stop_requested)" in process
     assert "state->lift_full_setup_required = true" in process
-    stopping = process.split("LIFT_INTERPOLATION_STATE_STOPPING", 2)[2].split(
+    stopping = process.split("LIFT_INTERPOLATION_STATE_STOPPING) {", 1)[1].split(
         "LIFT_INTERPOLATION_STATE_STARVATION_CLEARING", 1
     )[0]
     assert "!state->lift_full_setup_required" in stopping
@@ -446,8 +461,20 @@ def test_canopen_emcy_observer_preserves_7390_and_fits_hardware_filters(
     )[1].split("return queue_lift_interpolation_trigger", 1)[0]
     assert "if (!high_voltage_feedback_ready)" in safe_fault
     assert "reset_lift_motion_state(state, now_ms)" in safe_fault
-    starvation_clear = process.split(
-        "LIFT_INTERPOLATION_STATE_STARVATION_CLEARING", 1
-    )[1].split("LIFT_INTERPOLATION_STATE_LEVELING", 1)[0]
-    assert "desired_direction == LIFT_INTERP_DIRECTION_HOLD" in starvation_clear
-    assert "SERVO_DRIVE_CONTROL_DISABLE_VOLTAGE" in starvation_clear
+    guard = process.split("if (lift_output_in_progress(", 1)[1].split(
+        "LIFT_INTERPOLATION_STATE_STARVATION_CLEARING", 1)[0]
+    assert "desired_direction == LIFT_INTERP_DIRECTION_HOLD" in guard
+    assert "SERVO_DRIVE_CONTROL_DISABLE_VOLTAGE" in guard
+    assert guard.index("refresh_lift_feedback") < guard.index("queue_lift_axis_fault_disable")
+    assert "state->lift_disable_pending = true" in guard
+
+
+def test_lift_emcy_report_does_not_depend_on_verbose_logging(root: pathlib.Path) -> None:
+    source = _read(root, "ecu/diag/src/runtime_monitor.c")
+    assert "[ECU LIFT EMCY]" in source
+    events = source.split("static void print_lift_emcy_events(", 1)[1].split(
+        "void runtime_monitor_print_cpu0", 1)[0]
+    assert "last_emcy_fault_code" in events
+    assert "emcy_fault_count" in events and "reported" in events
+    regular = source.split("[ECU HYD]", 1)[1].split("#if ECU_DEBUG_MONITOR_VERBOSE", 1)[0]
+    assert "print_lift_emcy_events(snapshot)" in regular

@@ -47,10 +47,6 @@ typedef struct {
     float target_speed_mps;
     float target_wheel_speed_mps[ECU_WHEEL_COUNT];
     float target_steer_deg[ECU_WHEEL_COUNT];
-    /* Explicit linkage contract; false for direct commissioning/adjustment. */
-    bool ackermann_linked;
-    float steering_wheelbase_mm;
-    float steering_track_width_mm;
     float target_height_mm;
     float height_rate_mm_s;
     vehicle_lift_request_t lift_request;
@@ -60,6 +56,9 @@ typedef struct {
      * and not proof that a mechanical brake has physically released.
      */
     bool brake_release;
+    bool inhibit_traction_increase;
+    bool can2_restart_neutral;
+    bool can2_feedback_required; /* Poll disabled axes only. Never grants motion. */
     bool steer_commission_interlock_ok;
     bool steer_commission_steering_neutral;
     bool steer_zero_calibration_request;
@@ -157,6 +156,11 @@ typedef struct {
     bool can2_partial_group_recovery_active;
     bool can2_recovery_steer_sync_pending;
     uint32_t can2_partial_group_recovery_count;
+    uint8_t can2_stop_phase;
+    uint8_t can2_stop_awaiting_nodes;
+    /* Atomic event: upper 24 bits = retry count; low byte = Node5..8 mask. */
+    uint32_t steer_endpoint_retry_event;
+    bool can2_reference_uncertain;
     uint32_t can2_command_stale_count;
     uint32_t can2_last_command_stale_ms;
     bool presteer_drive_hold_active;

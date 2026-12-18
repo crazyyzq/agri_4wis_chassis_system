@@ -487,13 +487,13 @@ def test_v10_remote_estop_reset_preconditions_are_profile_scoped_for_steer_only(
         "static void update_runtime_monitor_snapshot", 1
     )[0]
     assert "out->zero_speed = s_runtime.hardware_feedback.zero_speed_confirmed" in precondition_fn
-    assert "out->brake_applied = false" in precondition_fn
+    assert "out->standstill_permitted = false" in precondition_fn
     assert "#if ECU_BUILD_PROFILE_STEER4_REMOTE_90" in precondition_fn
     profile_block = precondition_fn.split("#if ECU_BUILD_PROFILE_STEER4_REMOTE_90", 1)[1].split(
         "#endif", 1
     )[0]
     assert "out->zero_speed = true" in profile_block
-    assert "out->brake_applied = true" in profile_block
+    assert "out->standstill_permitted = true" in profile_block
     assert "steering-only commissioning" in profile_block
 
 
@@ -569,7 +569,8 @@ def test_v10_node8_tpdo1_acceptance_workaround_is_profile_scoped_and_position_ga
     )[0]
     assert "node_id == ECU_CANOPEN_STEER_RR_NODE_ID" in feedback_fn
     assert "out->feedback_fresh" in feedback_fn
-    assert "out->tpdo1_fresh = true" in feedback_fn
+    assert "out->tpdo1_fresh = true" not in feedback_fn
+    assert "out->statusword_from_sdo = true" in feedback_fn
     assert "out->tpdo1_rx_count == 0U" in feedback_fn
 
 

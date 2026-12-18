@@ -23,6 +23,12 @@ typedef enum {
 } remote_link_state_t;
 
 typedef enum {
+    REMOTE_TRACTION_NORMAL = 0,
+    REMOTE_TRACTION_NO_INCREASE,
+    REMOTE_TRACTION_RAMP_DOWN
+} remote_traction_quality_t;
+
+typedef enum {
     REMOTE_ARM_DISARMED = 0,
     REMOTE_ARM_WAIT_NEUTRAL,
     REMOTE_ARM_READY
@@ -115,7 +121,7 @@ typedef struct {
     bool estop_latched;
     bool a_class_fault;
     bool zero_speed;                /* Observed zero speed; false when unavailable. */
-    bool brake_applied;             /* Independent brake-applied feedback only. */
+    bool standstill_permitted;      /* Startup/reset/power gate, not brake feedback. */
     bool brake_release_confirmed;   /* Independent brake-release feedback only. */
     bool throttle_low;
     bool steering_neutral;
@@ -135,7 +141,10 @@ typedef struct {
     bool sbus_valid;
     bool sbus_failsafe;
     bool sbus_timeout;
-    bool decode_error_limit;
+    bool sbus_sample_repeated; /* Same trusted frame as the previous task pass. */
+    bool power_outside_center; /* Physical CH4, before debounce fallback. */
+    bool adjust_controls_centered; /* Physical HOME, P, CH2 and CH14. */
+    remote_traction_quality_t traction_quality;
     bool credibility_error;
     remote_position_t ch13_estop;
     remote_position_t gear;
@@ -164,6 +173,9 @@ typedef struct {
 
 typedef struct {
     remote_link_state_t link_state;
+    remote_traction_quality_t traction_quality;
+    bool fresh_neutral;
+    bool fresh_adjust_neutral;
     remote_arm_state_t arm_state;
     remote_estop_state_t estop_state;
     ecu_estop_source_t estop_source;

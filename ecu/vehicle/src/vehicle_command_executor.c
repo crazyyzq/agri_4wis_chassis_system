@@ -17,9 +17,16 @@ typedef struct {
     local_io_device_state_t local_io;
     warning_light_device_state_t warning_light;
     vehicle_motion_command_mailbox_t motion_mailbox;
+    /* CAN2 owner only. A torn publication must not pause the watchdog. */
+    bool motion_snapshot_seen;
+    uint32_t motion_snapshot_ms;
     vehicle_can3_command_mailbox_t can3_mailbox;
     volatile uint32_t local_output_intent_mask;
     volatile uint32_t hydraulic_output_intent_mask;
+    /* Single-word publications: CAN2 owns readiness, IO owns applied output.
+     * CAN3 alone owns the request session below. */
+    uint32_t track_ready_ms;
+    uint32_t track_applied_mask;
     uint32_t track_gate_requested_valve_mask;
     uint32_t track_gate_request_timestamp_ms;
 } vehicle_executor_runtime_t;
@@ -170,6 +177,12 @@ static void update_executor_motion_diagnostics(vehicle_executor_state_t *executo
         s_runtime.motion.can2_recovery_steer_sync_pending;
     executor->can2_partial_group_recovery_count =
         s_runtime.motion.can2_partial_group_recovery_count;
+    executor->can2_stop_phase = (uint8_t)s_runtime.motion.stop.phase;
+    executor->can2_stop_awaiting_nodes = s_runtime.motion.stop.awaiting_nodes;
+    const steer_endpoint_t *watch = &s_runtime.motion.steer_endpoint;
+    __atomic_store_n(&executor->steer_endpoint_retry_event,
+                     (watch->retry_count << 8) | watch->last_retry_mask, __ATOMIC_RELEASE);
+    executor->can2_reference_uncertain = s_runtime.motion.stop.reference_uncertain;
     executor->presteer_drive_hold_active =
         s_runtime.motion.presteer_drive_hold_active;
     executor->presteer_target_reached =
@@ -366,30 +379,27 @@ static void update_track_valve_gate_session(const vehicle_actuator_command_t *co
 }
 
 static void gate_track_valves_until_presteer_ready(vehicle_actuator_command_t *command,
-                                                  uint32_t command_timestamp_ms)
+                                                  uint32_t command_timestamp_ms,
+                                                  uint32_t now_ms)
 {
-    if (command == 0 || !command->track_assist_requested) {
-        update_track_valve_gate_session(command, command_timestamp_ms);
+    update_track_valve_gate_session(command, command_timestamp_ms);
+    if (s_runtime.track_gate_requested_valve_mask == 0U) {
         return;
     }
 
-    update_track_valve_gate_session(command, command_timestamp_ms);
-
-    bool ready_was_evaluated_after_this_request =
-        s_runtime.track_gate_request_timestamp_ms == 0U ||
-        timestamp_reached(s_runtime.motion.track_assist_steer_ready_eval_ms,
-                          s_runtime.track_gate_request_timestamp_ms);
-
-    if (!s_runtime.motion.track_assist_steer_approximately_ready ||
-        !ready_was_evaluated_after_this_request) {
+    /* Do not mix a CAN2 timestamp from one evaluation with the ready
+     * flag from another, or renew permission if CAN2 ceases to run. */
+    uint32_t ready_ms = __atomic_load_n(&s_runtime.track_ready_ms, __ATOMIC_ACQUIRE);
+    if (!command->track_assist_requested || ready_ms == 0U ||
+        !timestamp_reached(ready_ms, s_runtime.track_gate_request_timestamp_ms) ||
+        !command_snapshot_timestamp_is_fresh(now_ms, ready_ms, ECU_CAN2_COMMAND_STALE_TIMEOUT_MS)) {
         command->hydraulic_valve_mask &= ~track_valve_mask();
         command->track_rate_mm_s = 0.0f;
     }
 }
 
-/* CAN2 drive current assist is allowed only after the CAN3 hydraulic adapter
- * has actually opened a track-width valve.  This prevents a wheel from pushing
- * against a closed hydraulic circuit while the pump is still starting.
+/* A valve request is not an output. During reversal, wait for the IO task
+ * to commit the matching direction. This is not mechanical spool feedback.
  */
 static void gate_track_assist_current_until_valve_open(vehicle_actuator_command_t *command)
 {
@@ -400,8 +410,13 @@ static void gate_track_assist_current_until_valve_open(vehicle_actuator_command_
         return;
     }
 
-    bool valve_open =
-        (s_runtime.lift_hydraulic.last_valve_mask & track_valve_mask()) != 0U;
+    uint32_t requested = command->hydraulic_valve_mask & track_valve_mask();
+    uint32_t intent = __atomic_load_n(&s_runtime.hydraulic_output_intent_mask,
+                                      __ATOMIC_ACQUIRE) & track_valve_mask();
+    uint32_t applied = __atomic_load_n(&s_runtime.track_applied_mask, __ATOMIC_ACQUIRE);
+    bool valve_open = (requested == ECU_HYD_VALVE_TRACK_EXTEND_MASK ||
+                       requested == ECU_HYD_VALVE_TRACK_RETRACT_MASK) &&
+                      requested == intent && requested == applied;
     command->track_assist_active = valve_open;
     if (!valve_open) {
         for (uint32_t wheel = 0U; wheel < ECU_WHEEL_COUNT; ++wheel) {
@@ -471,8 +486,8 @@ bool vehicle_command_executor_apply(vehicle_executor_state_t *executor,
     vehicle_executor_runtime_init_once();
     publish_motion_command_snapshot(&s_runtime.motion_mailbox, command, now_ms);
     publish_can3_command_snapshot(&s_runtime.can3_mailbox, command, now_ms);
-    executor->motion_result = ECU_DEVICE_APPLY_OK;
-    executor->lift_hydraulic_result = ECU_DEVICE_APPLY_OK;
+    /* Publication is not execution. Only the bus tasks report whether their
+     * adapters accepted a command; an older result cannot judge this one. */
     executor->local_io_result = local_io_device_apply(&s_runtime.local_io,
                                                       config,
                                                       command);
@@ -491,8 +506,6 @@ bool vehicle_command_executor_apply(vehicle_executor_state_t *executor,
     executor->last_command = *command;
     executor->applied_sequence++;
     return executor->power_result == ECU_DEVICE_APPLY_OK &&
-           executor->motion_result == ECU_DEVICE_APPLY_OK &&
-           executor->lift_hydraulic_result == ECU_DEVICE_APPLY_OK &&
            executor->local_io_result == ECU_DEVICE_APPLY_OK &&
            executor->warning_light_result == ECU_DEVICE_APPLY_OK;
 }
@@ -515,8 +528,19 @@ bool vehicle_command_executor_flush_can2_motion(vehicle_executor_state_t *execut
                                       &command,
                                       &command_sequence,
                                       &command_timestamp_ms)) {
-        executor->motion_result = ECU_DEVICE_APPLY_OK;
-        return true;
+        if (!s_runtime.motion_snapshot_seen ||
+            command_snapshot_timestamp_is_fresh(now_ms, s_runtime.motion_snapshot_ms,
+                                                ECU_CAN2_COMMAND_STALE_TIMEOUT_MS)) {
+            return true;
+        }
+        /* Discard even partially copied data. Never extend the deadline
+         * because an interrupted writer left the sequence odd. */
+        vehicle_actuator_command_safe_default(&command);
+        command_timestamp_ms = s_runtime.motion_snapshot_ms;
+        command_sequence = 0U;
+    } else {
+        s_runtime.motion_snapshot_seen = true;
+        s_runtime.motion_snapshot_ms = command_timestamp_ms;
     }
     if (!command_snapshot_timestamp_is_fresh(
             now_ms,
@@ -525,14 +549,7 @@ bool vehicle_command_executor_flush_can2_motion(vehicle_executor_state_t *execut
         vehicle_actuator_command_t stale_safe_command;
         vehicle_actuator_command_safe_default(&stale_safe_command);
         stale_safe_command.source = COMMAND_SOURCE_SAFETY;
-        /* Preserve the measured HV window only long enough for CAN2 to submit
-         * an explicit zero/disable group.  The power/safety layers remain the
-         * authority that subsequently removes high voltage.
-         */
-        stale_safe_command.high_voltage_enable = command.high_voltage_enable;
-        stale_safe_command.high_voltage_feedback_ready =
-            command.high_voltage_feedback_ready;
-        stale_safe_command.high_voltage_disable_request = false;
+        /* Never resurrect motion permission from an expired snapshot. */
         command = stale_safe_command;
         executor->can2_command_stale_count++;
         executor->can2_last_command_stale_ms = now_ms;
@@ -545,15 +562,18 @@ bool vehicle_command_executor_flush_can2_motion(vehicle_executor_state_t *execut
                                                   &command,
                                                   command_sequence,
                                                   now_ms);
-    update_executor_motion_diagnostics(executor);
-    if (executor->motion_result != ECU_DEVICE_APPLY_OK) {
-        return false;
+    if (executor->motion_result == ECU_DEVICE_APPLY_OK) {
+        executor->motion_result = motion_device_flush_realtime(&s_runtime.motion,
+                                                               can2_motion_canopen,
+                                                               config,
+                                                               now_ms);
     }
-    executor->motion_result =
-        motion_device_flush_realtime(&s_runtime.motion,
-                                     can2_motion_canopen,
-                                     config,
-                                     now_ms);
+    uint32_t ready_ms = executor->motion_result == ECU_DEVICE_APPLY_OK &&
+                        command.track_assist_requested &&
+                        s_runtime.motion.track_assist_steer_ready_eval_ms == now_ms &&
+                        s_runtime.motion.track_assist_steer_approximately_ready ?
+                        now_ms : 0U;
+    __atomic_store_n(&s_runtime.track_ready_ms, ready_ms, __ATOMIC_RELEASE);
     update_executor_motion_diagnostics(executor);
     return executor->motion_result == ECU_DEVICE_APPLY_OK;
 }
@@ -592,7 +612,7 @@ bool vehicle_command_executor_flush_can3_lift_hydraulic(
                                        now_ms);
     }
     (void)command_sequence;
-    gate_track_valves_until_presteer_ready(&command, command_timestamp_ms);
+    gate_track_valves_until_presteer_ready(&command, command_timestamp_ms, now_ms);
 
     executor->lift_hydraulic_result =
         lift_hydraulic_device_apply(&s_runtime.lift_hydraulic,
@@ -646,6 +666,9 @@ bool vehicle_command_executor_flush_local_io(vehicle_executor_state_t *executor,
     output_mask = clear_conflicting_output_pair(
         output_mask, config->hydraulic_valve_interlock_pair56_mask);
     dio_service_write_output_mask(dio, output_mask);
+    __atomic_store_n(&s_runtime.track_applied_mask,
+                     dio->last_apply_ok ? (dio->output_mask & track_valve_mask()) : 0U,
+                     __ATOMIC_RELEASE);
     executor->local_io_result = dio->last_apply_ok ?
         ECU_DEVICE_APPLY_OK : ECU_DEVICE_APPLY_REJECTED;
     return executor->local_io_result == ECU_DEVICE_APPLY_OK;

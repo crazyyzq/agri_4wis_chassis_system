@@ -41,6 +41,17 @@ void remote_gear_fsm_update(remote_gear_fsm_t *fsm,
     fsm->request_rejected = false;
     fsm->requested_gear = gear_from_position(input->gear);
 
+    /* After a rejected shift, stopping with the selector still in D/R must
+     * not engage that gear automatically. Only a fresh physical P counts;
+     * neither an invalid switch sample nor HOME's software park is an ack.
+     */
+    if (fsm->state == GEAR_STATE_SHIFT_REJECTED &&
+        (input->gear != REMOTE_POS_CENTER || !preconditions->link_online ||
+         input->sbus_sample_repeated || input->traction_quality != REMOTE_TRACTION_NORMAL)) {
+        fsm->request_rejected = true;
+        return;
+    }
+
     if (preconditions->adjustment_active) {
         /* HOME-center adjustment uses the physical three-position gear switch
          * as a hydraulic direction selector for suspension service.  Keep the
@@ -69,10 +80,15 @@ void remote_gear_fsm_update(remote_gear_fsm_t *fsm,
         return;
     }
 
-    if (!preconditions->zero_speed && fsm->active_gear != fsm->requested_gear) {
+    if (!preconditions->zero_speed || fsm->active_gear != ECU_GEAR_REQUEST_P) {
+        /* The arbiter consumes active_gear, not the rejection diagnostic.
+         * Withdraw the previous direction through the normal P stop path.
+         */
+        fsm->active_gear = ECU_GEAR_REQUEST_P;
         fsm->state = GEAR_STATE_SHIFT_REJECTED;
         fsm->request_rejected = true;
-        fsm->diagnostic = DIAG_REJECT_DRIVE_REVERSE_WHILE_MOVING;
+        fsm->diagnostic = preconditions->zero_speed ? DIAG_REJECT_NOT_PARKED :
+                                                     DIAG_REJECT_DRIVE_REVERSE_WHILE_MOVING;
         return;
     }
     if (!preconditions->throttle_low) {

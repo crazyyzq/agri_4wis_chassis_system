@@ -168,6 +168,8 @@ typedef struct {
     int32_t actual_velocity_units;  /* Actual velocity, vendor velocity units. */
     uint32_t fault_latched;         /* Vendor latched-fault word. */
     uint16_t statusword;            /* CiA-402 stateword. */
+    bool statusword_from_sdo;       /* Read-side only. Does not synthesize TPDO1. */
+    uint32_t statusword_sdo_ms;
     int16_t actual_current_raw;     /* Vendor raw current feedback. */
     bool heartbeat_valid;
     bool heartbeat_operational_seen;
@@ -293,6 +295,13 @@ typedef struct {
     uint8_t active_sdo_node_id;
     uint16_t active_sdo_index;
     uint8_t active_sdo_subindex;
+    /* The legacy Node8 filter exception must use real 6041 readback. */
+    uint32_t active_sdo_start_ms;
+    uint32_t active_sdo_boot_count;
+    uint32_t node8_status_ms;
+    uint32_t node8_status_boot_count;
+    uint16_t node8_statusword;
+    bool node8_status_valid;
     uint16_t active_download_index;
     uint8_t active_download_subindex;
     uint8_t active_download_size;
@@ -301,6 +310,7 @@ typedef struct {
     uint8_t next_query;
     bool sdo_active;
     bool sdo_download_active;
+    bool downloads_inhibited;
     canopen_master_sdo_write_request_t active_download_request;
     canopen_master_sdo_write_request_t command_queue[CANOPEN_MASTER_COMMAND_QUEUE_CAPACITY];
     uint8_t command_queue_head;
@@ -473,6 +483,9 @@ canopen_master_pdo_group_result_t canopen_master_service_pdo_group_result(
 bool canopen_master_service_cancel_pdo_group(canopen_master_service_t *service,
                                              uint32_t group_sequence);
 void canopen_master_service_cancel_realtime_pdo(canopen_master_service_t *service);
+/* Called by the bus owner only. Discard pending actuator writes on stop. */
+void canopen_master_service_inhibit_downloads(canopen_master_service_t *service,
+                                              bool inhibit);
 
 /* Reinitialize one ECU-local CAN controller after its nonblocking primary TX
  * lane remains busy following a realtime PDO failure.  Existing bitrate,
