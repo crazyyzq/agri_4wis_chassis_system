@@ -41,7 +41,9 @@ def test_lift_preoperational_bootstrap_does_not_require_tpdo(root: pathlib.Path)
     assert "false, now_ms" in missing
     assert "ECU_CANOPEN_LIFT_SETUP_TIMEOUT_MS" in missing
     assert "state->lift_full_setup_required = true" in missing
-    assert stopped.index("if (!feedback_fresh)") < stopped.index("begin_prepared_lift_enable")
+    assert stopped.index("if (!feedback_fresh)") < stopped.index(
+        "if (!lift_direction_allowed_by_range(state, requested_direction))"
+    )
 
 
 def test_lift_leveling_handoff_uses_running_tolerance(root: pathlib.Path) -> None:
@@ -71,10 +73,10 @@ def test_lift_following_error_is_diagnostic_only(
     assert "ECU_LIFT_FOLLOWING_ERROR_GUARD_COUNTS" not in governor
     assert "speed_span * remaining_span" not in governor
     assert "LIFT_INTERPOLATION_STATE_STOPPING" not in governor
-    assert "state->lift_start_with_leveling = false" in running
+    assert "begin_lift_leveling(" not in running.split("static void begin_lift_leveling", 1)[0]
 
 
-def test_lift_settle_observer_cannot_block_first_interpolation_point(
+def test_lift_settle_observation_is_bounded_and_precedes_start(
     root: pathlib.Path,
 ) -> None:
     source = _read(root, "ecu/devices/src/lift_hydraulic_device.c")
@@ -82,12 +84,13 @@ def test_lift_settle_observer_cannot_block_first_interpolation_point(
         "if (state->lift_interpolation_state ==\n            LIFT_INTERPOLATION_STATE_SETTLING)",
         1,
     )[1].split(
-        "if (state->lift_interpolation_state ==\n            LIFT_INTERPOLATION_STATE_STOPPED)",
+        "if (state->lift_interpolation_state == LIFT_INTERPOLATION_STATE_STOPPED)",
         1,
     )[0]
-    assert "TPDO freshness" in settling
-    assert "(void)lift_axes_settled(state, now_ms);" in settling
-    assert "if (!lift_axes_settled(state, now_ms))" not in settling
+    assert settling.index("stop_lift_after_setup_timeout") < settling.index("lift_axes_settled(")
+    assert settling.index("lift_axes_settled(") < settling.index("lift_enable_settle_until_ms")
+    assert settling.index("!settled") < settling.index("SERVO_DRIVE_CONTROL_ENABLE_OPERATION")
+    assert "LIFT_INTERPOLATION_STATE_RUNNING" not in settling
 
 
 def test_lift_does_not_relevel_inside_running_spread_band(root: pathlib.Path) -> None:
@@ -362,7 +365,7 @@ def test_lift_range_reject_cannot_loop_enable_and_sdo_setup(
 
     timeout = lift_c.split(
         "static bool stop_lift_after_setup_timeout", 1
-    )[1].split("static bool process_lift_interpolation", 1)[0]
+    )[1].split("\n}", 1)[0]
     assert "lift_restart_requires_neutral = true" in timeout
     assert "SERVO_DRIVE_CONTROL_DISABLE_VOLTAGE" in timeout
     assert "LIFT_INTERPOLATION_STATE_STOPPING" in timeout

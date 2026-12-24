@@ -273,6 +273,7 @@ static void update_executor_lift_hydraulic_diagnostics(vehicle_executor_state_t 
         s_runtime.lift_hydraulic.pump_start_timeout_count;
     executor->lift_interpolation_state =
         (uint8_t)s_runtime.lift_hydraulic.lift_interpolation_state;
+    executor->lift_neutral_result = (uint8_t)s_runtime.lift_hydraulic.lift_neutral_result;
     executor->lift_requested_direction =
         s_runtime.lift_hydraulic.lift_requested_direction;
     executor->lift_active_direction =
@@ -281,6 +282,10 @@ static void update_executor_lift_hydraulic_diagnostics(vehicle_executor_state_t 
         (uint8_t)s_runtime.lift_hydraulic.lift_feedback_fresh_mask;
     executor->lift_axis_fault_mask =
         (uint8_t)s_runtime.lift_hydraulic.lift_axis_fault_mask;
+    executor->lift_enabled_mask = (uint8_t)s_runtime.lift_hydraulic.lift_enabled_mask;
+    executor->lift_read_verified_mask = (uint8_t)s_runtime.lift_hydraulic.lift_read_verified_mask;
+    executor->lift_start_blocked_mask = (uint8_t)s_runtime.lift_hydraulic.lift_start_blocked_mask;
+    executor->lift_restart_requires_neutral = s_runtime.lift_hydraulic.lift_restart_requires_neutral;
     executor->lift_preload_points_completed =
         s_runtime.lift_hydraulic.lift_preload_points_completed;
     executor->lift_interpolation_queued_count =

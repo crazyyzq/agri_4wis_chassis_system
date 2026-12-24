@@ -606,6 +606,7 @@ static void build_runtime_monitor_snapshot(uint32_t now_ms,
         s_runtime.executor.hydraulic_pump_start_timeout_count;
     out->lift_interpolation_state =
         s_runtime.executor.lift_interpolation_state;
+    out->lift_neutral_result = s_runtime.executor.lift_neutral_result;
     out->lift_requested_direction =
         s_runtime.executor.lift_requested_direction;
     out->lift_active_direction =
@@ -614,6 +615,10 @@ static void build_runtime_monitor_snapshot(uint32_t now_ms,
         s_runtime.executor.lift_feedback_fresh_mask;
     out->lift_axis_fault_mask =
         s_runtime.executor.lift_axis_fault_mask;
+    out->lift_enabled_mask = s_runtime.executor.lift_enabled_mask;
+    out->lift_read_verified_mask = s_runtime.executor.lift_read_verified_mask;
+    out->lift_start_blocked_mask = s_runtime.executor.lift_start_blocked_mask;
+    out->lift_restart_requires_neutral = s_runtime.executor.lift_restart_requires_neutral;
     out->lift_preload_points_completed =
         s_runtime.executor.lift_preload_points_completed;
     out->lift_interpolation_queued_count =
@@ -856,6 +861,7 @@ static bool can3_lift_realtime_window_active(void)
     case LIFT_INTERPOLATION_STATE_PRELOADING:
     case LIFT_INTERPOLATION_STATE_TRIGGERING:
     case LIFT_INTERPOLATION_STATE_RUNNING:
+    case LIFT_INTERPOLATION_STATE_SOFT_STOP:
     case LIFT_INTERPOLATION_STATE_READY_TO_SWITCH_ON:
     case LIFT_INTERPOLATION_STATE_SWITCHING_ON:
     case LIFT_INTERPOLATION_STATE_ENABLING_OPERATION:

@@ -52,7 +52,8 @@ class CPU0:
                 if name not in ('canopen_node_feedback_t', 'CO_t', 'CO_SDOclient_t',
                                 'canopen_master_service_t', 'canopen_master_snapshot_t',
                                 'vehicle_actuator_command_t', 'remote_control_request_t',
-                                'lift_hydraulic_device_state_t',
+                                'lift_hydraulic_device_state_t', 'lift_soft_stop_t',
+                                'canopen_master_sdo_read_request_t',
                                 'canopen_master_sdo_write_request_t',
                                 'canopen_master_pdo_request_t',
                                 'canopen_master_pdo_group_descriptor_t') or name in self.fields:
@@ -179,6 +180,9 @@ class Lift:
     def put(self, name, fmt, *values):
         self.rv.cpu.mem_write(self.state + self.offset[name], struct.pack('<' + fmt, *values))
 
+    def respond_to_read(self, ms, **values):
+        respond_to_lift_read(self.rv, self.service, ms, **values)
+
     def start(self, phase=7):
         self.idle = self.complete = True
         self.batches = []
@@ -204,11 +208,11 @@ class Lift:
         rv.cpu.mem_write(self.service + rv.fields['canopen_master_service_t'][
             'callback_now_ms'], struct.pack('<I', ms))
 
-    def tick(self, now, request=3, accepted=True):
+    def tick(self, now, request=3, accepted=True, *, hv=True):
         direction = {3: 1, 2: 0xffffffff}.get(request, 0)
         target = 490.0 if request == 2 else 10.0
         args = (self.state, self.service, self.config, direction,
-                int.from_bytes(struct.pack('<f', target), 'little'), request, 1, now)
+                int.from_bytes(struct.pack('<f', target), 'little'), request, int(hv), now)
         assert self.rv.call('process_lift_interpolation', *args) == accepted, f'FSM t={now}'
 
     def expect_group(self, word):
@@ -368,20 +372,26 @@ class Lift:
         base = self.service + service['command_queue']
         # The replay starts from a fresh, empty SDO queue.
         assert rv.cpu.mem_read(self.service + service['command_queue_tail'], 1)[0] == 0
-        settings = []
+        # 20 mm/s @ 2 rev/mm: 40 motor rev/s. BC2 velocity units are
+        # 0.1 count/s, while one acceleration unit is 10 counts/s^2.
+        expected = {0x6081: 16000000 if speed_mm_s == 6 else speed_mm_s * 262144 * 10}
+        if speed_mm_s in (20, 25):
+            expected.update({0x6083: 131072 if speed_mm_s == 20 else 262144,
+                             0x6084: 131072})
+        settings = {index: [] for index in expected}
         for i in range(count):
             entry = rv.cpu.mem_read(base + i * rv.sizes[request], rv.sizes[request])
-            if struct.unpack_from('<H', entry, offsets['index'])[0] != 0x6081:
+            index = struct.unpack_from('<H', entry, offsets['index'])[0]
+            if index not in settings:
                 continue
             assert entry[offsets['subindex']] == 0 and entry[offsets['size']] == 4
-            settings.append((entry[offsets['node_id']], struct.unpack_from('<i', entry, offsets['value'])[0]))
-        # Legacy 6 mm/s image had a rounded profile cap. New 10 mm/s uses
-        # the calibrated 262144 counts/mm and ten velocity units per count/s.
-        expected = 16000000 if speed_mm_s == 6 else speed_mm_s * 262144 * 10
-        assert settings == [(n, expected) for n in self.nodes], settings
-        print(f'CAN3 setup: 0x6081:00 queued on all four axes: {settings}')
+            value = struct.unpack_from('<i', entry, offsets['value'])[0]
+            settings[index].append((entry[offsets['node_id']], value))
+        for index, value in expected.items():
+            assert settings[index] == [(n, value) for n in self.nodes], (hex(index), settings[index])
+            print(f'CAN3 setup: 0x{index:04X}:00 queued on all four axes: {value}')
 
-    def stroke(self, extend, speed_mm_s):
+    def stroke(self, extend, speed_mm_s, distance_mm=480):
         """Check rate as well as travel with delayed ideal feedback, not a load model."""
         request, direction, goal = (2, -1, 490) if extend else (3, 1, 10)
         # 262144 count/mm, 50 points/s. Allow integer rounding of one point.
@@ -391,8 +401,11 @@ class Lift:
         self.put('lift_requested_direction', 'b', direction)
         self.put('lift_command_target_position_counts', 'i', -262144 * goal)
         self.put('lift_setup_deadline_ms', 'I', 2000)
-        origins = [-round((goal + direction * 479 + d) * 262144) for d in (0, 1, -1, 0.5)]
+        origins = [-round((goal + direction * (distance_mm - d)) * 262144)
+                   for d in (1, 0, 2, 0.5)]
         actual = last = origins
+        prior_steps = [0] * 4
+        max_rise = max_fall = 0
         pending = deque()
         controls, stamps = [], []
         for ms in range(2, 90000, 2):
@@ -404,6 +417,7 @@ class Lift:
                 for node, x, old in zip(self.nodes, actual, prior):
                     self.rv.inject(1, 0x180 + node, struct.pack('<ii', x, (x - old) * 500))
                     self.rv.inject(1, 0x280 + node, struct.pack('<IHh', 0, 0x5237, 0))
+            self.respond_to_read(ms)
             self.tick(ms, request)
             if not self.batches:
                 continue
@@ -422,36 +436,215 @@ class Lift:
             deltas = [(y - x) * direction for x, y in zip(last, new)]
             assert all(0 <= d <= max_step for d in deltas), (ms, deltas, max_step)
             peak_step = max(peak_step, *deltas)
-            if len(stamps) == 250:
+            changes = [x - y for x, y in zip(deltas, prior_steps)]
+            max_rise = max(max_rise, max(changes))
+            max_fall = max(max_fall, -min(changes))
+            if speed_mm_s in (20, 25):
+                # At 20 ms, 5 mm/s^2 changes a step by 524.288 counts.
+                # The previous 25 mm/s test build used twice the launch slope.
+                rise_limit = 527 if speed_mm_s == 20 else 1051
+                assert all(-527 <= change <= rise_limit for change in changes), (
+                    distance_mm, ms, prior_steps, deltas)
+            elif len(stamps) == 250:  # Legacy 6 and 10 mm/s profiles.
                 assert peak_step >= max_step - 1, (speed_mm_s, peak_step, max_step)
+            prior_steps = deltas
             if len(stamps) < 3:
                 assert new == origins
             pending.append(new)
             stamps.append(ms)
             last = new
-        assert controls == [7, 15, 63, 0]
-        assert all(b - a == 20 for a, b in zip(stamps, stamps[1:]))
+        if 'lift_read_verified_mask' in self.offset:
+            assert controls == [7, 15, 15, 63, 0]
+            # The trigger has its own SYNC between the third hold and first move.
+            assert stamps[3] - stamps[2] >= 20
+            assert all(b - a == 20 for i, (a, b) in enumerate(zip(stamps, stamps[1:])) if i != 2)
+        else:  # Historical ELF files predate the post-enable anchor.
+            assert controls == [7, 15, 63, 0]
+            assert all(b - a == 20 for a, b in zip(stamps, stamps[1:]))
         assert actual == [-262144 * goal] * 4
+        if distance_mm == 480:
+            assert peak_step >= max_step - 1, (speed_mm_s, peak_step, max_step)
+        if speed_mm_s in (20, 25):
+            assert max(prior_steps) <= 527, prior_steps
+            assert 522 <= max_fall <= 527, max_fall
+        if speed_mm_s == 20:
+            assert 522 <= max_rise <= 527, max_rise
+            cruise = speed_mm_s * 262144 // 50
+            if distance_mm < 80:
+                assert peak_step < cruise, 'short travel must not reach cruise'
+            elif distance_mm >= 80.5:
+                assert peak_step == cruise, (distance_mm, peak_step)
+        if speed_mm_s == 25:
+            assert 1046 <= max_rise <= 1051, max_rise
+            if distance_mm < 93.75:
+                assert peak_step < max_step, 'short travel must not reach cruise'
+            elif distance_mm == 94.0:
+                # Each 20 ms launch increment is floor(52428.8) count/s.
+                # After 125 samples that is 100 count/s (= 2 counts/point)
+                # below cruise. Another full point needs about 0.5 mm.
+                assert peak_step == max_step - 2, (distance_mm, peak_step)
+            elif distance_mm >= 94.5:
+                assert peak_step == max_step, (distance_mm, peak_step)
         self.time(ms + 2)
         self.tick(ms + 2, request)
         assert self.rv.word(self.state + self.offset['lift_interpolation_state']) == 0
-        print(f'Ideal feedback: {len(stamps)} groups at 20 ms; peak {peak_step} counts/step; '
+        print(f'Ideal feedback: {distance_mm} mm, {len(stamps)} groups at 20 ms; '
+              f'peak {peak_step} counts/step; max rise/fall {max_rise}/{max_fall}; '
               f'all reached {goal} mm and disabled at {ms} ms')
 
+    def motion_feedback(self, ms, positions, steps, *, skip=None):
+        self.time(ms)
+        for node, position, step in zip(self.nodes, positions, steps):
+            if node != skip:
+                self.rv.inject(1, 0x180 + node, struct.pack('<ii', position, step * 500))
+                self.rv.inject(1, 0x280 + node, struct.pack('<IHh', 0, 0x5237, 0))
 
-def check_joystick(rv):
+    def pop_point(self):
+        assert len(self.batches) == 1, self.batches
+        batch = self.batches.pop()
+        assert [c for c, _ in batch] == [0x400 + n for n in self.nodes], batch
+        return [struct.unpack('<i', p)[0] for _, p in batch]
+
+    def check_neutral_curve(self, ms, positions, steps, lag):
+        """Model a bounded drive queue. Measure from TPDO0, not the last ECU point."""
+        sign = 1 if steps[0] > 0 else -1
+        queue = [[p - i * v for p, v in zip(positions, steps)] for i in range(lag, -1, -1)]
+        origin = actual = queue[0]
+        velocity = steps
+        self.motion_feedback(ms + 2, actual, velocity)
+        self.tick(ms + 2, 1)
+        assert not self.batches, 'healthy neutral cut torque before ramping down'
+        zero_samples = moving_points = 0
+        for delay in range(20, 501, 20):
+            feedback = queue.pop(0)
+            if delay > 20:
+                velocity = [p - old for p, old in zip(feedback, actual)]
+            actual = feedback
+            zero_samples = zero_samples + 1 if not any(velocity) else 0
+            self.motion_feedback(ms + delay, actual, velocity)
+            self.tick(ms + delay, 1)
+            if self.batches and self.batches[0][0][0] == 0x309:
+                self.expect_group(0)
+                assert zero_samples >= 2 and moving_points >= 4, (delay, moving_points)
+                assert actual == positions
+                self.batches.clear()
+                self.time(ms + delay + 2)
+                self.tick(ms + delay + 2, 1)
+                assert not self.batches
+                assert self.rv.word(self.state + self.offset['lift_interpolation_state']) == 0
+                extra = max(abs(p - o) for p, o in zip(positions, origin)) / 262144
+                print(f'Neutral: lag={lag} points, {moving_points} ramp points, '
+                      f'{extra:.3f} mm incl. queued travel, disable at {delay} ms')
+                return moving_points
+            target = self.pop_point()
+            delta = [p - old for p, old in zip(target, positions)]
+            assert all(0 <= sign * d <= sign * v for d, v in zip(delta, steps))
+            assert all(0 <= sign * (p - o) <= 5 * 262144 for p, o in zip(target, origin))
+            assert all(-490 * 262144 <= p <= -10 * 262144 for p in target)
+            if any(delta):
+                assert all(0 < sign * d < sign * v for d, v in zip(delta, steps))
+                moving_points += 1
+            queue.append(target)
+            positions, steps = target, delta
+        raise AssertionError('neutral did not disable the group within the stop budget')
+
+    def check_cruise_interrupts(self, speed_mm_s):
+        """Only healthy operator neutral may decelerate at cruise."""
+        cruise = speed_mm_s * 262144 // 50
+        ramp_ms = 4000 if speed_mm_s == 20 else 2500
+        for request, reverse, sign, goal in ((2, 3, -1, 490), (3, 2, 1, 10)):
+            for event, stop in (('neutral', 1), ('buffered', 1), ('long queue', 1), ('reverse', reverse),
+                                ('safe stop', 0), ('EMCY', request)):
+                self.start()
+                self.put('lift_requested_direction', 'b', sign)
+                self.put('lift_active_direction', 'b', sign)
+                self.put('lift_command_target_position_counts', 'i', -262144 * goal)
+                position, step = -250 * 262144, 0
+                for ms in range(20, 5601, 20):
+                    self.motion_feedback(ms, [position] * 4, [step] * 4)
+                    self.tick(ms, request)
+                    target = self.pop_point()[0]
+                    step, position = target - position, target
+                    if step == sign * cruise:
+                        break
+                assert ramp_ms <= ms <= ramp_ms + 40 and step == sign * cruise, (event, ms, step)
+                if stop == 1:
+                    lag = {'neutral': 0, 'buffered': 3, 'long queue': 5}[event]
+                    n = self.check_neutral_curve(ms, [position] * 4, [step] * 4, lag)
+                    # Four usable mm including previously issued travel;
+                    # each pair of complementary weights adds one full step.
+                    assert n == min(15, (2 * (4 * 262144 - lag * cruise)) // cruise)
+                    continue
+                self.time(ms + 2)
+                if event == 'EMCY':
+                    self.alarm()
+                self.tick(ms + 2, stop)
+                self.expect_group(0)
+        print('Lift: both cruise directions ramp on neutral; reversal, safe stop and EMCY preempt')
+
+
+def respond_to_lift_read(rv, can3, ms, *, mode=7, buffered=0, drive_status=None):
+    """Complete one queued CAN3 upload in RAM, never touch a CAN adapter."""
+    service = rv.fields['canopen_master_service_t']
+    def address(field):
+        return can3 + service[field]
+    count = rv.cpu.mem_read(address('read_queue_count'), 1)[0]
+    if not count:
+        return
+    name = 'canopen_master_sdo_read_request_t'
+    tail = rv.cpu.mem_read(address('read_queue_tail'), 1)[0]
+    entry = address('read_queue') + tail * rv.sizes[name]
+    fields = rv.fields[name]
+    node = rv.cpu.mem_read(entry + fields['node_id'], 1)[0]
+    index = struct.unpack('<H', rv.cpu.mem_read(entry + fields['index'], 2))[0]
+    sub = rv.cpu.mem_read(entry + fields['subindex'], 1)[0]
+    status = (drive_status or {}).get(node, 0xf000)
+    size, value = {(0x6061, 0): (1, mode), (0x60c4, 4): (4, buffered),
+                   (0x1002, 0): (4, status)}[index, sub]
+    assert node in Lift.nodes
+    rv.cpu.mem_write(address('read_queue_tail'), bytes([(tail + 1) % 32]))
+    rv.cpu.mem_write(address('read_queue_count'), bytes([count - 1]))
+    rv.cpu.mem_write(address('active_sdo_start_ms'), struct.pack('<I', ms))
+    snapshot = rv.fields['canopen_master_snapshot_t']
+    def field(key):
+        return address('snapshot') + snapshot[key]
+    for key, fmt, val in [('node_id', 'B', node), ('index', 'H', index),
+                          ('subindex', 'B', sub), ('size', 'B', size), ('value', 'I', value)]:
+        rv.cpu.mem_write(field('last_sdo_' + key), struct.pack('<' + fmt, val))
+    rv.cpu.mem_write(field('last_sdo_abort_code'), bytes(4))
+    seq = field('sdo_upload_count')
+    rv.cpu.mem_write(seq, struct.pack('<I', rv.word(seq) + 1))
+
+
+def check_joystick(rv, speed_mm_s=None):
     req, cmd = 0x70000, 0x71000
     remote = rv.fields['remote_control_request_t']
     command = rv.fields['vehicle_actuator_command_t']
     # Track/suspension arbitration can suppress lift, but cannot turn a held
     # CH2 into an operator acknowledgement of a lift fault.
-    for phase, stick, expected in ((2, -1000, 2), (2, 1000, 3), (1, 0, 1),
-                                   (5, 1000, 0), (4, -1000, 0), (7, 0, 0)):
+    cases = [(2, -1000, 2), (2, 1000, 3), (1, 0, 1),
+             (5, 1000, 0), (4, -1000, 0), (7, 0, 0)]
+    if 'lift_soft_stop' in rv.fields['lift_hydraulic_device_state_t']:
+        cases.extend([(2, 0, 1), (3, 0, 0), (4, 0, 0), (5, 0, 0), (6, 0, 0)])
+    for phase, stick, expected in cases:
+        rv.cpu.mem_write(req, bytes(rv.sizes['remote_control_request_t']))
         rv.cpu.mem_write(cmd, bytes(rv.sizes['vehicle_actuator_command_t']))
         rv.cpu.mem_write(req + remote['adjust_state'], struct.pack('<I', phase))
         rv.cpu.mem_write(req + remote['clearance_per_mille'], struct.pack('<h', stick))
         rv.call('apply_remote_adjust_command', req, cmd)
         assert rv.word(cmd + command['lift_request']) == expected, (phase, stick)
+        if speed_mm_s in (20, 25) and expected in (2, 3):
+            rate, = struct.unpack('<f', rv.cpu.mem_read(cmd + command['height_rate_mm_s'], 4))
+            assert rate == (speed_mm_s if expected == 2 else -speed_mm_s), (stick, rate)
+    if 'lift_soft_stop' in rv.fields['lift_hydraulic_device_state_t']:
+        for key, value in [('steer_zero_calibration_request', 1),
+                           ('traction_quality', 1), ('traction_quality', 2)]:
+            rv.cpu.mem_write(req, bytes(rv.sizes['remote_control_request_t']))
+            rv.cpu.mem_write(req + remote['adjust_state'], struct.pack('<I', 1))
+            rv.cpu.mem_write(req + remote[key], bytes([value]))
+            rv.cpu.mem_write(cmd + command['lift_request'], struct.pack('<I', 1))
+            rv.call('apply_remote_adjust_command', req, cmd)
+            assert rv.word(cmd + command['lift_request']) == 0, key
     print('Arbiter: only actual stick neutral can acknowledge; up extends, down retracts')
 
 
@@ -472,7 +665,7 @@ if __name__ == '__main__':
     parser.add_argument('elf')
     parser.add_argument('--capture', help='CAN CSV from lift_post_ferrite_live_20261217_120746')
     strokes = parser.add_mutually_exclusive_group()
-    for speed in (6, 10):
+    for speed in (6, 10, 20, 25):
         strokes.add_argument(f'--stroke-{speed}', dest='stroke_speed', action='store_const',
                              const=speed, help=f'Exercise {speed} mm/s ELF in both directions')
     args = parser.parse_args()
@@ -487,7 +680,13 @@ if __name__ == '__main__':
     if args.stroke_speed:
         lift.stroke(True, args.stroke_speed)
         lift.stroke(False, args.stroke_speed)
-    check_joystick(target)
+        if args.stroke_speed in (20, 25):
+            distances = ((25.0, 79.5, 80.0, 80.5) if args.stroke_speed == 20 else
+                         (25.0, 93.5, 94.0, 94.5))
+            for i, distance in enumerate(distances):
+                lift.stroke(i % 2 == 0, args.stroke_speed, distance)
+            lift.check_cruise_interrupts(args.stroke_speed)
+    check_joystick(target, args.stroke_speed)
     lift.exercise()
     if args.stroke_speed:
         lift.check_profile(args.stroke_speed)

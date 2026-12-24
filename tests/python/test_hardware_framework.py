@@ -2660,21 +2660,22 @@ def test_can3_lift_direction_change_clears_buffer_outside_operation_enabled(
     interpolation_period_at = setup.index("ECU_CANOPEN_OBJ_INTERPOLATION_TIME_PERIOD")
     clear_at = setup.index("ECU_CANOPEN_OBJ_INTERPOLATION_BUFFER_CLEAR")
     assert (
-        shutdown_at
+        clear_at
         < vendor_option_at
         < mode_select_at
         < interpolation_mode_at
         < interpolation_period_at
-        < clear_at
+        < shutdown_at
     )
     assert "SERVO_DRIVE_CONTROL_SWITCH_ON" not in setup
     assert "SERVO_DRIVE_CONTROL_ENABLE_OPERATION" not in setup
-    assert "LIFT_SETUP_SDO_WRITES_ENABLED_PER_NODE (12U)" in lift_c
-    assert "LIFT_SETUP_SDO_WRITES_DISABLED_PER_NODE (9U)" in lift_c
+    assert "canopen->snapshot.sdo_download_count + canopen->command_queue_count" in setup
+    assert "CANOPEN_MASTER_DEBUG_COMMAND_NMT_PRE_OPERATIONAL" in lift_c
+    assert "CANOPEN_MASTER_DEBUG_COMMAND_NMT_RESET" not in lift_c
     assert (
         setup.index("SERVO_DRIVE_CONTROL_DISABLE_VOLTAGE")
         < setup.index("SERVO_DRIVE_CONTROL_FAULT_RESET")
-        < shutdown_at
+        < clear_at
     )
     assert "ECU_CANOPEN_OBJ_INTERPOLATION_MODE" in setup
     assert "0U, 2U, ECU_CANOPEN_LIFT_INTERPOLATION_MODE" in setup
@@ -2728,12 +2729,15 @@ def test_can3_lift_direction_change_clears_buffer_outside_operation_enabled(
     assert "ECU_LIFT_INTERPOLATION_SPEED_COUNTS_PER_SEC \\" in config_h
     assert "(ECU_LIFT_MM_TO_COUNTS * ECU_LIFT_INTERPOLATION_SPEED_MM_S)" in config_h
     assert "ECU_LIFT_INTERPOLATION_ACCEL_COUNTS_PER_SEC2" in config_h
-    assert "(ECU_LIFT_MM_TO_COUNTS * 8.0f)" in config_h
-    assert "#define ECU_LIFT_INTERPOLATION_SPEED_MM_S             (10.0f)" in config_h
+    assert "ECU_LIFT_MM_TO_COUNTS * ECU_LIFT_INTERPOLATION_ACCEL_MM_S2" in config_h
+    assert "ECU_LIFT_MM_TO_COUNTS * ECU_LIFT_INTERPOLATION_DECEL_MM_S2" in config_h
+    assert "ECU_LIFT_MOTOR_SPEED_RPM / (60.0f * ECU_LIFT_MOTOR_REVS_PER_MM)" in config_h
     profile = config_h.split("#define ECU_LIFT_PROFILE_VELOCITY_UNITS", 1)[1].split("#endif", 1)[0]
     assert "ECU_LIFT_INTERPOLATION_SPEED_COUNTS_PER_SEC" in profile
     assert "ECU_CANOPEN_VELOCITY_UNITS_PER_COUNT_PER_SEC" in profile
-    assert "#define ECU_LIFT_PROFILE_ACCEL_UNITS                (250000)" in config_h
+    assert "ECU_LIFT_INTERPOLATION_ACCEL_COUNTS_PER_SEC2 / 10" in config_h
+    assert "ECU_LIFT_INTERPOLATION_DECEL_COUNTS_PER_SEC2 / 10" in config_h
+    assert "ECU_LIFT_PROFILE_DECEL_UNITS" in lift_c
     assert "ECU_LIFT_FOLLOWING_ERROR_WINDOW_COUNTS \\" in config_h
     assert "(ECU_LIFT_MM_TO_COUNTS * 10.0f)" in config_h
     assert "three preloaded stationary points" in config_h
@@ -2742,12 +2746,12 @@ def test_can3_lift_direction_change_clears_buffer_outside_operation_enabled(
     assert "ECU_LIFT_RUNNING_SPREAD_WARNING_COUNTS \\" in config_h
     assert "(ECU_LIFT_MM_TO_COUNTS * 15.0f)" in config_h
     # P0 contract: a neutral sample must never be replaced by the previous
-    # endpoint command. The four-axis disable group is emitted immediately and
-    # the next request uses the prepared synchronous enable path.
+    # endpoint command. Only healthy motion may enter the bounded stop.
     assert "ECU_LIFT_REMOTE_NEUTRAL_STOP_CONFIRM_MS" not in config_h
     assert "lift_remote_neutral_stop_confirmed" not in lift_c
     assert "lift_remote_neutral_since_ms" not in lift_h
     assert "operator_neutral_requested" in lift_c
+    assert "service_lift_soft_stop" in lift_c
     assert "begin_lift_leveling(state, LIFT_INTERP_DIRECTION_HOLD)" not in lift_c
     process = lift_c.split("static bool process_lift_interpolation", 1)[1]
     process = process.split("static bool build_pump_velocity_request", 1)[0]
@@ -2857,13 +2861,13 @@ def test_can3_pump_setup_completion_starts_fresh_feedback_timeout_window(
     assert "state->pump_pressure_ready = false" in completed
 
 
-def test_can3_lift_setup_uses_sdo_completion_not_sparse_tpdo1_as_hard_gate(
+def test_can3_lift_uses_post_enable_feedback_without_changing_pump_policy(
     root: pathlib.Path,
 ) -> None:
     lift_c = read(root, "ecu/devices/src/lift_hydraulic_device.c")
 
     helper = lift_c.split("static bool servo_setup_feedback_allows_ready", 1)[1]
-    helper = helper.split("static bool lift_axes_setup_feedback_ready", 1)[0]
+    helper = helper.split("static void begin_lift_readback", 1)[0]
     assert "lack of a fresh TPDO1 is not by itself" in lift_c
     assert "feedback.tpdo1_fresh &&" in helper
     assert "feedback.fault_latched != 0U" in helper
@@ -2871,11 +2875,14 @@ def test_can3_lift_setup_uses_sdo_completion_not_sparse_tpdo1_as_hard_gate(
     assert "feedback.statusword" not in helper
     assert "SERVO_DRIVE_STATUS_OPERATION_ENABLED_MASK" not in lift_c
 
-    lift_ready = lift_c.split("static bool lift_axes_setup_feedback_ready", 1)[1]
+    lift_ready = lift_c.split("static bool poll_lift_readback", 1)[1]
     lift_ready = lift_ready.split("static bool queue_lift_setup_sdos", 1)[0]
     pump_setup = lift_c.split("static bool ensure_hydraulic_pump_velocity_setup", 1)[1]
     pump_setup = pump_setup.split("static bool read_hydraulic_pump_feedback", 1)[0]
-    assert "servo_setup_feedback_allows_ready(" in lift_ready
+    assert "ECU_CANOPEN_OBJ_MODES_OF_OPERATION_DISPLAY" in lift_ready
+    assert "CANOPEN_PDO_MODE_INTERPOLATED_POSITION" in lift_ready
+    assert "feedback.statusword == 0x162FU" in lift_c
+    assert "state->lift_enabled_mask != LIFT_ALL_AXES_MASK" in lift_c
     assert "servo_setup_feedback_allows_ready(canopen, node->node_id)" in pump_setup
 
 
@@ -2897,7 +2904,8 @@ def test_can3_lift_clears_vendor_fault_and_recovers_without_transport_reset(
     setup = setup.split("static bool begin_lift_interpolation_setup", 1)[0]
     assert "feedback.fault_latched != 0U" in setup
     assert "ECU_CANOPEN_OBJ_FAULT_LATCHED" in setup
-    assert "expected_writes++" in setup
+    assert "if (node_ok && fault)" in setup
+    assert "canopen->command_queue_count" in setup
 
     refresh = lift_c.split("static bool refresh_lift_feedback", 1)[1]
     refresh = refresh.split("static bool servo_setup_feedback_allows_ready", 1)[0]
@@ -2955,7 +2963,7 @@ def test_can3_lift_brief_feedback_gap_defers_but_timeout_disables_all_axes(
     process = lift_c.split("static bool process_lift_interpolation", 1)[1]
     missing_feedback_block = process.split(
         "if (!fresh && !state->lift_disable_pending)", 1
-    )[1].split("if (fresh)", 1)[0]
+    )[1].split("\n        }", 1)[0]
     assert "state->lift_feedback_missing_since_ms = now_ms" in missing_feedback_block
     before, after = missing_feedback_block.split("ECU_CANOPEN_LIFT_FEEDBACK_TIMEOUT_MS", 1)
     assert "queue_lift_axis_fault_disable" not in before
@@ -2964,29 +2972,20 @@ def test_can3_lift_brief_feedback_gap_defers_but_timeout_disables_all_axes(
     assert "return true;" in after
 
 
-def test_can3_lift_progress_stall_soft_recovers_without_axis_disable(
-    root: pathlib.Path,
-) -> None:
+def test_can3_lift_stall_confirmation_precedes_reprime(root: pathlib.Path) -> None:
     lift_c = read(root, "ecu/devices/src/lift_hydraulic_device.c")
-
-    stall_block = lift_c.split(
-        "const bool progress_stalled =\n"
-        "        lift_progress_stalled(state, command_target_position_counts, now_ms);",
-        1,
-    )[1].split("if (!state->lift_targets_initialized)", 1)[0]
-    assert "visible jerk" in stall_block
-    assert "same absolute-position stream" in stall_block
-    assert "state->lift_interpolation_reject_count++" in stall_block
-    assert "lift_progress_watchdog_rebaseline(state, now_ms)" in stall_block
-    assert "lift_stream_reset_trajectory(state, now_ms)" not in stall_block
-    assert "SERVO_DRIVE_CONTROL_DISABLE_VOLTAGE" not in stall_block
-    assert "LIFT_INTERPOLATION_STATE_STOPPING" not in stall_block
-    assert "state->lift_recovery_not_before_ms" not in stall_block
-    assert "const bool starvation_candidate" in lift_c
-    starvation_block = lift_c.split(
-        "const bool starvation_candidate", 1
-    )[1].split("if (starvation_candidate)", 1)[0]
-    assert "progress_stalled" in starvation_block
+    process = lift_c.split("static bool process_lift_interpolation(", 1)[1]
+    check = process.split("LIFT_INTERPOLATION_STATE_STARVATION_CHECK) {", 1)[1]
+    check = check.split("LIFT_INTERPOLATION_STATE_STARVATION_CLEARING) {", 1)[0]
+    # The ELF replay additionally verifies elapsed time, SDO responses,
+    # cancellation and the actual four-axis command sequence.
+    assert "poll_lift_readback(" in check
+    assert "ECU_LIFT_STARVATION_CONFIRM_MS" in check
+    assert "ECU_LIFT_STARVATION_RECOVERY_LIMIT" in check
+    assert "queue_lift_axis_fault_disable(" in check
+    assert check.index("!empty") < check.index("SERVO_DRIVE_CONTROL_ENABLE_OPERATION")
+    assert "submit_lift_target_group(" not in check
+    assert "lift_progress_watchdog_rebaseline(" not in check
 
 
 def test_can3_lift_uses_coherent_progress_from_each_measured_origin(
@@ -3266,6 +3265,7 @@ def test_can3_lift_new_reducer_immediate_neutral_stop_and_range_direction_contra
         "LIFT_INTERPOLATION_STATE_SWITCHING_ON",
         "LIFT_INTERPOLATION_STATE_ENABLING_OPERATION",
         "LIFT_INTERPOLATION_STATE_LEVELING",
+        "LIFT_INTERPOLATION_STATE_SOFT_STOP",
         "LIFT_INTERPOLATION_STATE_STARVATION_CLEARING",
     ]:
         assert token in tasks_c
@@ -3287,7 +3287,7 @@ def test_current_documentation_uses_one_lift_contract_and_index(root: pathlib.Pa
     assert "20 motor rev/10 mm" in current or "20 rev/10 mm" in current
     assert "262144 count/mm" in current
     for path in ("AGENTS.md", "doc/README.md", "doc/ECU/遥控操作逻辑说明书.md"):
-        assert "10 mm/s" in read(root, path), path
+        assert "20 mm/s" in read(root, path), path
     assert "12 rev/10 mm" not in current
     assert "normal speed is 5 mm/s" not in current.lower()
     assert "doc/README.md" in read(root, "AGENTS.md")

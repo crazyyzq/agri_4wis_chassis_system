@@ -7,6 +7,7 @@
 #include "canopen_master_service.h"
 #include "ecu_config.h"
 #include "ecu_types.h"
+#include "lift_soft_stop.h"
 #include "vehicle_types.h"
 
 typedef enum {
@@ -35,15 +36,28 @@ typedef enum {
     LIFT_INTERPOLATION_STATE_SWITCHING_ON,
     LIFT_INTERPOLATION_STATE_ENABLING_OPERATION,
     /* Fixed, finite four-axis pre-alignment used only before a new common
-     * extend/retract stream. Operator neutral never enters this state: it
-     * cancels the old trajectory and synchronously disables all four axes. */
+     * extend/retract stream. Never level in response to operator neutral. */
     LIFT_INTERPOLATION_STATE_LEVELING,
     /* A healthy Operation-Enabled group can stop if all interpolation buffers
      * are consumed after an abnormally late producer cycle.  Clear only the
      * bit-4 trigger edge, re-prime measured hold points, then resume without
      * disabling axes or resetting their absolute references. */
-    LIFT_INTERPOLATION_STATE_STARVATION_CLEARING
+    LIFT_INTERPOLATION_STATE_STARVATION_CLEARING,
+    /* No new points: CAN3 can service idle feedback SYNC and buffer reads. */
+    LIFT_INTERPOLATION_STATE_STARVATION_CHECK,
+    /* Append to preserve existing status codes in COM9 logs. */
+    LIFT_INTERPOLATION_STATE_SOFT_STOP
 } lift_interpolation_state_t;
+
+/* Last decision to leave the neutral ramp, not a brake acknowledgement. */
+typedef enum {
+    LIFT_NEUTRAL_NONE = 0,
+    LIFT_NEUTRAL_ZERO_CONFIRMED,
+    LIFT_NEUTRAL_NO_PROFILE,
+    LIFT_NEUTRAL_FEEDBACK,
+    LIFT_NEUTRAL_TIMEOUT,
+    LIFT_NEUTRAL_PREEMPTED
+} lift_neutral_result_t;
 
 typedef struct {
     uint32_t apply_count;
@@ -92,9 +106,17 @@ typedef struct {
     uint32_t last_lift_interpolation_ms;
     uint32_t lift_feedback_missing_since_ms;
     uint32_t lift_setup_deadline_ms;
+    uint32_t lift_setup_feedback_after_ms;
     uint32_t lift_setup_nmt_sent_mask;
     uint32_t lift_setup_expected_download_count;
     uint32_t lift_setup_abort_count_baseline;
+    uint32_t lift_switch_on_ready_ms;
+    uint32_t lift_read_start_ms;
+    uint32_t lift_read_next_ms;
+    uint32_t lift_read_upload_count;
+    uint32_t lift_read_verified_mask;
+    uint32_t lift_start_blocked_mask;  /* Leg order: 9, 11, 12, 10. */
+    uint32_t lift_enabled_mask;
     uint32_t lift_active_group_sequence;
     uint32_t lift_recovery_not_before_ms;
     uint32_t lift_enable_settle_until_ms;
@@ -103,6 +125,9 @@ typedef struct {
     uint32_t lift_last_stream_step_ms;
     uint32_t lift_target_group_submit_ms;
     uint32_t lift_target_group_tpdo0_baseline_count[ECU_WHEEL_COUNT];
+    uint32_t lift_feedback_tpdo0_count[ECU_WHEEL_COUNT];
+    lift_soft_stop_t lift_soft_stop;
+    lift_neutral_result_t lift_neutral_result;
     uint32_t lift_level_alignment_sample_count;
     uint32_t lift_level_alignment_sample_index;
     uint32_t lift_starvation_candidate_since_ms;
@@ -136,7 +161,6 @@ typedef struct {
     uint8_t lift_preload_points_completed;
     uint8_t lift_target_stable_samples;
     uint8_t lift_level_stable_samples;
-    uint8_t lift_starvation_candidate_samples;
     uint8_t lift_starvation_recovery_attempts;
     uint8_t lift_below_safe_range_mask;
     uint8_t lift_above_safe_range_mask;
@@ -163,6 +187,8 @@ typedef struct {
     bool lift_at_target_disabled;
     bool lift_setup_sdo_queued;
     bool lift_setup_enable_operation;
+    bool lift_checking_output_off;
+    bool lift_reuse_settings;
     bool lift_preload_group_pending;
     bool lift_target_group_feedback_pending;
     bool lift_settle_initialized;

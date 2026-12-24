@@ -352,10 +352,14 @@ static void apply_remote_adjust_command(const remote_control_request_t *remote,
         return;
     }
 
-    /* Only physical CH2 neutral acknowledges a stopped lift. Track width or
-     * suspension may take priority with CH2 still held; that is a SAFE_STOP,
-     * never permission to restart an interrupted lift when priority returns. */
-    if (remote->clearance_per_mille > ECU_REMOTE_CLEARANCE_EXTEND_PER_MILLE_MAX &&
+    /* Only deliberate CH2 neutral may authorize a deceleration tail. A
+     * substituted neutral, a change of owner or competing adjustment never
+     * extends the lift command or acknowledges an interrupted lift. */
+    if (remote->traction_quality == REMOTE_TRACTION_NORMAL &&
+        !remote->steer_zero_calibration_request &&
+        (remote->adjust_state == ADJUST_STATE_READY ||
+         remote_adjust_state_allows_clearance(remote->adjust_state)) &&
+        remote->clearance_per_mille > ECU_REMOTE_CLEARANCE_EXTEND_PER_MILLE_MAX &&
         remote->clearance_per_mille < ECU_REMOTE_CLEARANCE_RETRACT_PER_MILLE_MIN) {
         out->lift_request = VEHICLE_LIFT_REQUEST_NEUTRAL_STOP;
     } else {
@@ -373,7 +377,7 @@ static void apply_remote_adjust_command(const remote_control_request_t *remote,
          *
          *   right stick up   -> extend legs toward 490 mm
          *   right stick down -> retract legs toward 10 mm
-         *   middle band      -> cancel the endpoint and brake all four legs
+         *   middle band      -> cancel the endpoint; bounded stop if healthy
          */
         height_rate = ECU_REMOTE_MAX_HEIGHT_RATE_MM_S;
         out->target_height_mm = ECU_REMOTE_MAX_HEIGHT_TARGET_MM;

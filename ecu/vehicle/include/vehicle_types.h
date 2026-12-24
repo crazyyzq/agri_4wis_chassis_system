@@ -31,8 +31,7 @@ typedef struct {
 
 /* Ground-clearance intent must distinguish an operator's neutral request from
  * a safety stop.  Both have zero height rate, but only operator neutral may
- * keep the four lift axes enabled long enough to level before applying the
- * brakes. */
+ * request bounded deceleration before synchronous disable. Neither levels. */
 typedef enum {
     VEHICLE_LIFT_REQUEST_SAFE_STOP = 0,
     VEHICLE_LIFT_REQUEST_NEUTRAL_STOP,
@@ -103,10 +102,15 @@ typedef struct {
     int32_t hydraulic_pump_actual_velocity_units;
     uint32_t hydraulic_pump_start_timeout_count;
     uint8_t lift_interpolation_state;
+    uint8_t lift_neutral_result;
     int8_t lift_requested_direction;
     int8_t lift_active_direction;
     uint8_t lift_feedback_fresh_mask;
     uint8_t lift_axis_fault_mask;
+    uint8_t lift_enabled_mask;
+    uint8_t lift_read_verified_mask;
+    uint8_t lift_start_blocked_mask;
+    bool lift_restart_requires_neutral;
     uint8_t lift_preload_points_completed;
     uint32_t lift_interpolation_queued_count;
     uint32_t lift_interpolation_reject_count;

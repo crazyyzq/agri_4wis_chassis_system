@@ -19,6 +19,7 @@ from canopen_emcy_replay import (
     UC_RISCV_REG_PC,
     UC_RISCV_REG_RA,
     ELFFile,
+    respond_to_lift_read,
 )
 from ecu_debug_layout import DwarfLayout
 from unicorn.riscv_const import UC_RISCV_REG_MSTATUS
@@ -1120,31 +1121,51 @@ def lift_authorization(case):
     enabled = False
     cursor = 0
     no_key = case == "no_key"
-    for t in range(10, 9011, 2):
+    neutral = case in ("neutral", "neutral_estop")
+    estop_latched_at = None
+    position = {n: -52 * 262144 for n in range(9, 13)}
+    position[13] = 0
+    previous = position.copy()
+    # The output-off readback shifts startup by at least one SYNC. Test both
+    # the old 4000 ms interruption and loss after a real first preload point.
+    preload_cut = case in ("hv_before_preload", "hv_preload")
+    cut = None if case == "hv_preload" else (4000 if preload_cut else 4300)
+    for t in range(10, 7201 if neutral else 9011, 2):
         clock(t)
         w(b3["callback_now_ms"], t)
         if t % 20 == 0:
             tpdos(False, status=0x1670)
             for n in range(9, 14):
-                rv.inject(1, 0x180+n, struct.pack("<ii", -52*262144 if n != 13 else 0, 0))
+                velocity = (position[n] - previous[n]) * 500
+                rv.inject(1, 0x180+n, struct.pack("<ii", position[n], velocity))
+                previous[n] = position[n]
                 status = 0x1637 if n != 13 and enabled else 0x1670
                 rv.inject(1, 0x280+n, struct.pack("<IHh", 0, status, 0))
         if t % 10 == 0:
-            hv = no_key or (t >= 1910 and not (case == "hv" and 4000 <= t < 4700))
+            hv_drop = (case == "hv" or preload_cut) and cut is not None and cut <= t < 4700
+            hv = no_key or (t >= 1910 and not hv_drop)
             contactors(hv, hv)
             sbus(t, ch4=1950 if not no_key and 1400 <= t < 1900 else 1500,
                  home=1500 if t >= 2000 else 1050,
-                 lift=1050 if 2300 <= t < 6600 or t >= 6900 else 1500,
-                 estop=1950 if case == "estop" and 4000 <= t < 4700 else 1500)
+                 lift=1050 if 2300 <= t < 6600 or (not neutral and t >= 6900) else 1500,
+                 estop=1950 if ((case == "estop" and cut <= t < 4700) or
+                                (case == "neutral_estop" and t >= 6640)) else 1500)
             call("ecu_task_safety_supervisor_step", t)
             call("ecu_task_remote_manager_step", t)
             call("ecu_task_safety_supervisor_step", t)
             call("ecu_task_vehicle_control_step", t)
+            if (case == "neutral_estop" and t >= 6640 and estop_latched_at is None
+                    and nameat("estop_state", "REMOTE_ESTOP_") == "LATCHED"):
+                estop_latched_at = t
+                assert rd(cmd["lift_request"]) == 0
         if t < 2000:
             continue
         if no_key:
             assert not rd(cmd["high_voltage_enable"], "B")
             assert rd(cmd["high_voltage_feedback_ready"], "B")
+        # Supply only reads actually queued by the CAN3 owner. A write ACK
+        # alone is not the post-enable 6061 mode display.
+        respond_to_lift_read(rv, bus3, t)
         call("vehicle_command_executor_flush_can3_lift_hydraulic", C["executor"], bus3, t)
         count = rd(b3["command_queue_count"], "B")
         if count:  # external drives acknowledge every queued setup SDO
@@ -1153,9 +1174,15 @@ def lift_authorization(case):
         for _ in range(5):
             call("canopen_master_service_process_realtime_pdo", bus3, t)
         for stamp, ident, data in tx[cursor:]:
+            if cut is None and 0x409 <= ident <= 0x40c:
+                cut = (stamp // 10 + 1) * 10  # next vehicle command sample
             if 0x309 <= ident <= 0x30C:
                 enabled = data[0] in (15, 63)
-            if no_key or 4120 <= stamp < 6900:
+            if neutral:
+                if 0x409 <= ident <= 0x40C:
+                    position[ident - 0x400] = struct.unpack("<i", data)[0]
+                continue
+            if no_key or (cut is not None and cut + 120 <= stamp < 6900):
                 assert not (0x309 <= ident <= 0x30C and any(data[:2])), (
                     "unexpected switch-on/enable/trigger", stamp, hex(ident), data.hex())
                 assert not 0x409 <= ident <= 0x40C, ("old lift command replay", stamp)
@@ -1163,11 +1190,55 @@ def lift_authorization(case):
         if no_key and t >= 3100:
             assert nameat("arm_state", "REMOTE_ARM_") == "READY"
             return
-    for start, end in ((2300, 4080), (6900, 9000)):
+    if neutral:
+        if case == "neutral_estop":
+            # CH13 already passes the common 80 ms discrete input filter.
+            # Separate that delay from CAN3's response to the latched stop.
+            assert estop_latched_at == 6640 + 80, estop_latched_at
+        verify_neutral_stream(estop_latched_at)
+        return
+    assert cut is not None, "no first preload point to interrupt"
+    stop_by = cut + 120
+    if preload_cut:
+        holds = [d for t, i, d in tx if 2300 <= t < cut and 0x409 <= i <= 0x40c]
+        if case == "hv_preload":
+            assert len(holds) == 4 and all(struct.unpack('<i', p)[0] == -52 * 262144 for p in holds)
+        else:
+            assert not holds
+        assert not any(0x309 <= i <= 0x30c and d[0] == 63 for t, i, d in tx if t < 6900)
+    for start, end in ([(2300, cut)] if not preload_cut else []) + [(6900, 9000)]:
         fired = {i for t, i, d in tx if start <= t < end and 0x309 <= i <= 0x30C and d[0] == 63}
         assert fired == set(range(0x309, 0x30D)), ("fresh lift blocked", start, fired)
-    assert {i for t, i, d in tx if 4000 <= t < 4120 and 0x309 <= i <= 0x30C
+        moved = {i for t, i, d in tx if start <= t < end and 0x409 <= i <= 0x40C
+                 and struct.unpack('<i', d)[0] < -52 * 262144}
+        assert moved == set(range(0x409, 0x40D)), ("moving points blocked", start, moved)
+    assert {i for t, i, d in tx if cut <= t < stop_by and 0x309 <= i <= 0x30C
             and d[:2] == bytes(2)} == set(range(0x309, 0x30D)), "stop not sent to four legs"
+
+
+def verify_neutral_stream(estop_latched_at):
+    """Trace CH2 through the final safety mailbox to four actual CANopen queues."""
+    lift = obj("lift_hydraulic_device_state_t", E["lift_hydraulic"])
+    result = rd(lift["lift_neutral_result"])
+    assert result == (5 if estop_latched_at else 1), ("unexpected stop reason", result)
+    stops = []
+    for n in range(9, 13):
+        disable = [t for t, i, d in tx if t >= 6600 and i == 0x300+n and d[:2] == bytes(2)]
+        assert len(disable) == 1, (n, disable)
+        stops.extend(disable)
+        points = [(t, struct.unpack("<i", d)[0]) for t, i, d in tx if i == 0x400+n]
+        before = [p for t, p in points if t < 6600]
+        after = [(t, p) for t, p in points if t >= 6600]
+        assert after and after[-1][0] < disable[0]
+        trace = before[-2:] + [p for _, p in after]
+        steps = [a - b for a, b in zip(trace, trace[1:])]
+        assert steps[0] > 0 and all(a >= b >= 0 for a, b in zip(steps, steps[1:])), steps
+        assert trace[1] - trace[-1] <= 5 * 262144
+        if estop_latched_at:
+            assert disable[0] == estop_latched_at, ("soft stop delayed estop", disable)
+        else:
+            assert steps[-2:] == [0, 0] and disable[0] <= 7080, (steps, disable)
+    assert len(set(stops)) == 1, stops
 
 
 scenarios = {
@@ -1181,6 +1252,10 @@ scenarios = {
     "lift_no_key": partial(lift_authorization, "no_key"),
     "lift_estop": partial(lift_authorization, "estop"),
     "lift_hv": partial(lift_authorization, "hv"),
+    "lift_hv_before_preload": partial(lift_authorization, "hv_before_preload"),
+    "lift_hv_preload": partial(lift_authorization, "hv_preload"),
+    "lift_neutral": partial(lift_authorization, "neutral"),
+    "lift_neutral_estop": partial(lift_authorization, "neutral_estop"),
     "track_rearm": partial(hydraulic_rearm, True),
     "suspension_rearm": partial(hydraulic_rearm, False),
     **{

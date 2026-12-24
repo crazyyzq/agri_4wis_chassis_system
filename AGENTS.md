@@ -194,7 +194,8 @@ CAN1 10 ms, CAN3 2 ms, IO 10 ms, diagnostics 100 ms
 
 Ground-clearance lift is electric Node9–12 motion; it does not start Node13.
 
-- Normal trajectory: 10 mm/s, 8 mm/s^2, three stationary preload points, then
+- Normal trajectory: 20 mm/s (2400 rpm), 5 mm/s^2 acceleration,
+  5 mm/s^2 endpoint deceleration, three stationary preload points, then
   one RPDO2 target per axis plus one SYNC every 20 ms. Each target is linearly
   interpolated from that axis's fresh measured origin to the same endpoint, so
   an uneven starting height never causes a step or a hidden alignment phase.
@@ -208,16 +209,20 @@ Ground-clearance lift is electric Node9–12 motion; it does not start Node13.
 - In HOME-center idle, drives may be configured while disabled. Switch-on and
   operation-enable use separate four-axis RPDO1 groups plus SYNC, avoiding
   sequential brake release.
-- Operator neutral cancels the old endpoint immediately and synchronously
-  disables all four axes so drive brakes hold. It must not keep the previous
-  extend/retract command alive for debounce, enter feedback-chasing leveling or
-  replay cached points. The next non-neutral request starts from fresh TPDO
-  positions through the coherent four-axis enable/preload path.
+- CH2 neutral cancels the old endpoint immediately. Only healthy RUNNING
+  motion may enter SOFT_STOP (16): one shared 100–320 ms velocity taper
+  based on each axis's last signed increment. Budget issued lead and a 1 mm
+  reserve within a 5 mm software travel target; verify actual travel on hardware.
+  Never debounce, level, replay or re-prime during this stop. Confirm two new
+  all-axis zero-speed samples before normal synchronous disable. Faults,
+  loss of authority, insufficient feedback/room, timeout or re-push bypass
+  the remaining curve. After an interrupted stop, require physical neutral
+  again. Restart only from fresh TPDOs via synchronized enable and preload.
 - Safety stop/high-voltage loss/stale command disables immediately; it does not
   wait for leveling.
 - During motion, position following error and axis spread are recorded for
-  diagnostics only; neither is an automatic stop or speed gate. Final disable
-  still requires <=3 mm and zero speed.
+  diagnostics only; neither is an automatic stop or speed gate. Only normal
+  endpoint completion requires <=3 mm and zero speed.
 - Below 10 mm, only extension toward the safe band is allowed. Above 490 mm,
   only retraction is allowed. Normal bidirectional control returns once all legs
   are inside 10–490 mm. Mixed low/high violations or mechanically implausible

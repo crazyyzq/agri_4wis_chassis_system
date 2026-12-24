@@ -307,7 +307,8 @@ void runtime_monitor_print_cpu0(const runtime_monitor_snapshot_t *snapshot)
            "remote_range_deg=%s axis_mask=0x0F "
            "drive_rpdo=%s can3_rpdo=%s "
            "mapping_write=%u flash_write=0 brake_control=none "
-           "lift_speed_um_s=%lu lift_profile_velocity=%ld\r\n",
+           "lift_speed_um_s=%lu lift_profile_velocity=%ld "
+           "lift_accel_um_s2=%lu lift_decel_um_s2=%lu\r\n",
            ECU_BUILD_PROFILE_TEXT,
            ECU_BUILD_PROFILE_TEXT,
            commissioning_policy_text(),
@@ -323,7 +324,9 @@ void runtime_monitor_print_cpu0(const runtime_monitor_snapshot_t *snapshot)
                ECU_COMMISSIONING_STEER_ONLY_MODE == 0),
            (unsigned int)ECU_ENABLE_MAINTENANCE_SDO_WRITES,
            (unsigned long)(ECU_LIFT_INTERPOLATION_SPEED_MM_S * 1000.0f),
-           (long)ECU_LIFT_PROFILE_VELOCITY_UNITS);
+           (long)ECU_LIFT_PROFILE_VELOCITY_UNITS,
+           (unsigned long)(ECU_LIFT_INTERPOLATION_ACCEL_MM_S2 * 1000.0f),
+           (unsigned long)(ECU_LIFT_INTERPOLATION_DECEL_MM_S2 * 1000.0f));
 
     printf("[ECU MON] t=%lu seq=%lu led=%s sbus_valid=%s sbus_conn=%s fs=%s "
            "frames=%lu dec_err=%lu link=%s lost=%u traction_q=%u "
@@ -530,7 +533,7 @@ void runtime_monitor_print_cpu0(const runtime_monitor_snapshot_t *snapshot)
     printf("[ECU HYD] hyd=%s valve_cmd=0x%08lx valve_req=0x%08lx valve_out=0x%08lx "
            "valve_block=0x%08lx pump[state=%u fb=%s vel=%ld timeout=%lu] "
            "pump_tpdo[fresh=%s t0=%lu/%lu t1=%lu/%lu sw=0x%04x flt=0x%08lx] "
-           "lift[state=%u req=%d active=%d fresh=0x%02x fault=0x%02x pre=%u q=%lu rej=%lu fail=%lu rec=%lu fb_retry=%lu fb_timeout=%lu "
+           "lift[state=%u req=%d active=%d fresh=0x%02x fault=0x%02x en=0x%02x rd=0x%02x off_blk=0x%02x need_neutral=%u pre=%u q=%lu rej=%lu fail=%lu rec=%lu fb_retry=%lu fb_timeout=%lu soft=%u "
            "range[rej=%lu low=0x%02x high=0x%02x invalid=0x%02x] "
            "delta=%ld spread=%ld max_spread=%ld spread_warn=%lu "
            "actual=%ld/%ld/%ld/%ld t0=%ld e0=%ld] "
@@ -557,6 +560,10 @@ void runtime_monitor_print_cpu0(const runtime_monitor_snapshot_t *snapshot)
            (int)snapshot->lift_active_direction,
            (unsigned int)snapshot->lift_feedback_fresh_mask,
            (unsigned int)snapshot->lift_axis_fault_mask,
+           (unsigned int)snapshot->lift_enabled_mask,
+           (unsigned int)snapshot->lift_read_verified_mask,
+           (unsigned int)snapshot->lift_start_blocked_mask,
+           (unsigned int)snapshot->lift_restart_requires_neutral,
            (unsigned int)snapshot->lift_preload_points_completed,
            (unsigned long)snapshot->lift_interpolation_queued_count,
            (unsigned long)snapshot->lift_interpolation_reject_count,
@@ -564,6 +571,7 @@ void runtime_monitor_print_cpu0(const runtime_monitor_snapshot_t *snapshot)
            (unsigned long)snapshot->lift_interpolation_recovery_count,
            (unsigned long)snapshot->lift_post_sync_feedback_retry_count,
            (unsigned long)snapshot->lift_post_sync_feedback_timeout_count,
+           (unsigned int)snapshot->lift_neutral_result,
            (unsigned long)snapshot->lift_range_direction_reject_count,
            (unsigned int)snapshot->lift_below_safe_range_mask,
            (unsigned int)snapshot->lift_above_safe_range_mask,
@@ -1062,7 +1070,7 @@ void runtime_monitor_print_cpu0(const runtime_monitor_snapshot_t *snapshot)
            "valve_cmd=0x%08lx valve_req=0x%08lx valve_out=0x%08lx "
            "valve_block=0x%08lx valve_block_cnt=%lu "
            "pump[state=%u fb=%s vel=%ld timeout=%lu] "
-           "lift_interp[state=%u req=%d active=%d fresh=0x%02x fault=0x%02x preload=%u fail=%lu] "
+           "lift_interp[state=%u req=%d active=%d fresh=0x%02x fault=0x%02x en=0x%02x rd=0x%02x off_blk=0x%02x need_neutral=%u preload=%u fail=%lu soft=%u] "
            "res[pwr=%s mot=%s lift=%s io=%s warn=%s]\r\n",
            bool_text(snapshot->brake_release),
            bool_text(snapshot->high_voltage_enable),
@@ -1083,8 +1091,13 @@ void runtime_monitor_print_cpu0(const runtime_monitor_snapshot_t *snapshot)
            (int)snapshot->lift_active_direction,
            (unsigned int)snapshot->lift_feedback_fresh_mask,
            (unsigned int)snapshot->lift_axis_fault_mask,
+           (unsigned int)snapshot->lift_enabled_mask,
+           (unsigned int)snapshot->lift_read_verified_mask,
+           (unsigned int)snapshot->lift_start_blocked_mask,
+           (unsigned int)snapshot->lift_restart_requires_neutral,
            (unsigned int)snapshot->lift_preload_points_completed,
            (unsigned long)snapshot->lift_interpolation_failure_count,
+           (unsigned int)snapshot->lift_neutral_result,
            device_result_text(snapshot->power_result),
            device_result_text(snapshot->motion_result),
            device_result_text(snapshot->lift_hydraulic_result),

@@ -330,6 +330,9 @@
 #define ECU_CANOPEN_LIFT_SYNC_ENABLE_TIMEOUT_MS   (1000U)
 #define ECU_CANOPEN_LIFT_PRELOAD_POINTS           (3U)
 #define ECU_CANOPEN_LIFT_INTERPOLATION_MODE       (0)
+/* BC2 analyzer sequence: separate switch-on and operation-enable by 50 ms.
+ * The brake settling observation runs INSIDE the existing enable dwell. */
+#define ECU_CANOPEN_LIFT_SWITCH_ON_DWELL_MS       (50U)
 #define ECU_CANOPEN_LIFT_ENABLE_SETTLE_MS         (1500U)
 #define ECU_CANOPEN_LIFT_SETTLE_SAMPLE_MS         (100U)
 #define ECU_CANOPEN_LIFT_SETTLE_STABLE_MS         (300U)
@@ -625,6 +628,11 @@
  */
 #define ECU_CANOPEN_OBJ_DEVICE_TYPE      (0x1000U)
 #define ECU_CANOPEN_OBJ_ERROR_REGISTER   (0x1001U)
+#define ECU_CANOPEN_OBJ_MANUFACTURER_STATUS (0x1002U)
+/* BC2 1002:00 reports the drive's brake command and PWM stage, not a
+ * mechanical brake-closed sensor. 6041 alone can say disabled much earlier. */
+#define ECU_BC2_STATUS_BRAKE_ACTIVE      (1UL << 14)
+#define ECU_BC2_STATUS_PWM_DISABLED      (1UL << 15)
 #define ECU_CANOPEN_OBJ_STORE_PARAMETERS (0x1010U)
 #define ECU_CANOPEN_OBJ_IDENTITY         (0x1018U)
 #define ECU_CANOPEN_OBJ_STATUSWORD       (0x6041U)
@@ -779,15 +787,32 @@ typedef enum {
 #define ECU_LIFT_SHORTEST_POSITION_COUNTS            (-10000)
 #define ECU_LIFT_LONGEST_POSITION_COUNTS \
     ((int32_t)(-(ECU_LIFT_MM_TO_COUNTS * 490.0f)))
-/* Normal lift speed in either direction. This is independent of the track
- * cylinders, traction, steering and hydraulic pump speed settings. */
+/* CAN3 Node9..12 only. 2400 motor rpm / (60 s/min * 2 rev/mm) = 20 mm/s.
+ * Use the same physical ramp for extension and retraction. */
+#define ECU_LIFT_MOTOR_SPEED_RPM                     (2400.0f)
 #ifndef ECU_LIFT_INTERPOLATION_SPEED_MM_S
-#define ECU_LIFT_INTERPOLATION_SPEED_MM_S             (10.0f)
+#define ECU_LIFT_INTERPOLATION_SPEED_MM_S \
+    (ECU_LIFT_MOTOR_SPEED_RPM / (60.0f * ECU_LIFT_MOTOR_REVS_PER_MM))
 #endif
+/* Speed-up and endpoint braking are independent. Increasing the launch
+ * slope must not shorten the distance reserved for a normal endpoint. */
+#define ECU_LIFT_INTERPOLATION_ACCEL_MM_S2           (5.0f)
+#define ECU_LIFT_INTERPOLATION_DECEL_MM_S2           (5.0f)
+/* Ordinary CH2 neutral only. Budget includes lead already issued to the BC2
+ * drives. The reserve is an engineering allowance, not a measured brake
+ * distance. A protective stop never waits for this profile. */
+#define ECU_LIFT_SOFT_STOP_TRAVEL_MM                 (5.0f)
+#define ECU_LIFT_SOFT_STOP_RESERVE_MM                (1.0f)
+#define ECU_LIFT_SOFT_STOP_MIN_RAMP_MS               (100U)
+#define ECU_LIFT_SOFT_STOP_MAX_RAMP_MS               (320U)
+#define ECU_LIFT_SOFT_STOP_SETTLE_TIMEOUT_MS         (160U)
+#define ECU_LIFT_SOFT_STOP_ZERO_SAMPLES              (2U)
 #define ECU_LIFT_INTERPOLATION_SPEED_COUNTS_PER_SEC \
     ((int32_t)(ECU_LIFT_MM_TO_COUNTS * ECU_LIFT_INTERPOLATION_SPEED_MM_S))
 #define ECU_LIFT_INTERPOLATION_ACCEL_COUNTS_PER_SEC2 \
-    ((int32_t)(ECU_LIFT_MM_TO_COUNTS * 8.0f))
+    ((int32_t)(ECU_LIFT_MM_TO_COUNTS * ECU_LIFT_INTERPOLATION_ACCEL_MM_S2))
+#define ECU_LIFT_INTERPOLATION_DECEL_COUNTS_PER_SEC2 \
+    ((int32_t)(ECU_LIFT_MM_TO_COUNTS * ECU_LIFT_INTERPOLATION_DECEL_MM_S2))
 #define ECU_LIFT_LEVELING_SPEED_COUNTS_PER_SEC \
     ((int32_t)(ECU_LIFT_MM_TO_COUNTS * 2.0f))
 #define ECU_LIFT_LEVELING_ACCEL_COUNTS_PER_SEC2 \
@@ -798,7 +823,7 @@ typedef enum {
 #define ECU_LIFT_MECHANICAL_PLAUSIBILITY_MARGIN_MM    (1.0f)
 /* Node9..12 use 0.1 count/s for 0x6081. Keep the drive limit tied to the
  * point generator, not to the 10000-count drive/steering motor scale.
- * 10 mm/s = 20 motor rev/s = 2621440 count/s = 26214400 drive units.
+ * 20 mm/s = 40 motor rev/s = 5242880 count/s = 52428800 drive units.
  * Commissioning builds can explicitly override the pair in CMake.
  */
 #ifndef ECU_LIFT_PROFILE_VELOCITY_UNITS
@@ -806,7 +831,12 @@ typedef enum {
     ((int32_t)(ECU_LIFT_INTERPOLATION_SPEED_COUNTS_PER_SEC * \
                ECU_CANOPEN_VELOCITY_UNITS_PER_COUNT_PER_SEC))
 #endif
-#define ECU_LIFT_PROFILE_ACCEL_UNITS                (250000)
+/* BC2 0x6083/0x6084: 10 counts/s^2 per unit, unlike 0x6081.
+ * Mode 7 still needs the ECU to shape every interpolated position. */
+#define ECU_LIFT_PROFILE_ACCEL_UNITS \
+    (ECU_LIFT_INTERPOLATION_ACCEL_COUNTS_PER_SEC2 / 10)
+#define ECU_LIFT_PROFILE_DECEL_UNITS \
+    (ECU_LIFT_INTERPOLATION_DECEL_COUNTS_PER_SEC2 / 10)
 /* This is a drive-side fault window. ECU lead and spread measurements
  * during travel are diagnostic only, not additional stop thresholds. */
 #define ECU_LIFT_FOLLOWING_ERROR_WINDOW_COUNTS \
